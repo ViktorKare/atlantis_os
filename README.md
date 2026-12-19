@@ -55,3 +55,19 @@ Point Atlantis at Ollama instances on other machines on your LAN and route work 
 ---
 
 Built by Viktor Kårefjärd and lots of AI tools.
+
+## Use Atlantis's tools from other MCP clients
+
+`agent/mcp_server.py` serves the agent tools (files, web, shell, browser) over MCP on stdio, with the same argument checks and limits Atlantis agents get. It uses only the standard library. Point an MCP client at it, locally or over ssh:
+
+```json
+{
+  "command": "ssh",
+  "args": ["you@server", "python3", "/path/to/atlantis_os/agent/mcp_server.py",
+           "--groups", "files,web", "--root", "/path/to/workspace"]
+}
+```
+
+- `--groups`: permission groups to expose, from `files`, `web`, `shell`, `browser`. The default is `files,web`.
+- `--root`: the folder the file and shell tools are confined to. The default is Atlantis's code-session folder, else your home folder.
+- `--read-only`: leaves out `write_file` and `edit_file`.
