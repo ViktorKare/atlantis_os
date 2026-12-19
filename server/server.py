@@ -6,6 +6,7 @@ Run with: python3 server.py
 from __future__ import annotations
 import json, os, re, sqlite3, time, datetime, threading, http.server, urllib.request, urllib.parse, subprocess, ssl, shutil, sys, platform, contextlib, concurrent.futures, socket, shlex, queue, uuid
 from pathlib import Path
+import html as html_lib
 
 BASE_DIR       = Path(__file__).parent           # server/
 ROOT_DIR       = BASE_DIR.parent                  # repo root
@@ -58,6 +59,30 @@ STOP_FLAG    = DATA_DIR / '.stop'
 
 DEFAULT_OLLAMA_ENDPOINT = 'http://localhost:11434'
 _ollama_host_cache = {'url': None, 'ts': 0.0}
+
+def parse_hub_search(html):
+    """Parse ollama.com/search result cards. The site's Tailwind classes churn
+    with every redesign, so key on things that are stable across them: one
+    <li> per model containing a /library/<name> link, blue size badges,
+    indigo capability badges, and a 'N downloads' title on the pull count."""
+    models, seen = [], set()
+    for card in re.findall(r'<li\b[^>]*>(.*?)</li>', html, re.DOTALL):
+        name = re.search(r'href="/library/([^"/:?#]+)"', card)
+        if not name or name.group(1) in seen:
+            continue
+        seen.add(name.group(1))
+        desc  = re.search(r'<p\b[^>]*>(.*?)</p>', card, re.DOTALL)
+        pulls = (re.search(r'title="[\d,]+ downloads"[^>]*>.*?<span\s*>([^<]+)</span>', card, re.DOTALL)
+                 or re.search(r'<span\s*>([\d.]+[MK]?)</span>\s*<span[^>]*>(?:&nbsp;)?\s*Pulls', card))
+        models.append({
+            'name':         name.group(1).strip(),
+            'description':  html_lib.unescape(re.sub(r'<[^>]+>', '', desc.group(1))).strip() if desc else '',
+            'sizes':        [s.strip() for s in re.findall(r'bg-\[#ddf4ff\][^>]*>([^<]+)<', card)],
+            'capabilities': [c.strip() for c in re.findall(r'bg-indigo-50[^>]*>([^<]+)<', card)],
+            'pulls':        pulls.group(1).strip() if pulls else '',
+        })
+    return models
+
 
 def resolve_ollama_endpoint(raw_endpoint=None):
     """Pick the first reachable host from a comma-separated endpoint string
@@ -3001,21 +3026,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                                    urllib.parse.urlencode(hub_params))
         except Exception as e:
             return self._json({'query': q, 'models': [], 'error': str(e)}, 502)
-        models = []
-        for card in re.findall(r'<li\s+class="flex items-baseline border-b border-neutral-200 py-6">.*?</li>', html, re.DOTALL):
-            name = re.search(r'href="/library/([^"]+)"', card)
-            if not name:
-                continue
-            desc  = re.search(r'<p class="max-w-lg break-words[^"]*">(.*?)</p>', card, re.DOTALL)
-            pulls = re.search(r'<span >([\d.]+[MK]?)</span>\s*<span class="hidden sm:flex">&nbsp;Pulls</span>', card)
-            models.append({
-                'name':         name.group(1).strip(),
-                'description':  re.sub(r'<[^>]+>', '', desc.group(1)).strip() if desc else '',
-                'sizes':        [s.strip() for s in re.findall(r'bg-\[#ddf4ff\][^>]*>([^<]+)<', card)],
-                'capabilities': [c.strip() for c in re.findall(r'bg-indigo-50[^>]*>([^<]+)<', card)],
-                'pulls':        pulls.group(1).strip() if pulls else '',
-            })
-        self._json({'query': q, 'page': int(page or 1), 'models': models})
+        self._json({'query': q, 'page': int(page or 1), 'models': parse_hub_search(html)})
 
     def _models_tags(self):
         qs = self.path.split('?', 1)[-1] if '?' in self.path else ''
@@ -3369,7 +3380,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header('Access-Control-Allow-Headers', 'Content-Type')
 
     def log_message(self, fmt, *args):
-        if '/api/' in self.path:
+        # self.path is unset when the request line itself failed to parse
+        # (e.g. a TLS handshake sent to the plain-HTTP port).
+        if '/api/' in getattr(self, 'path', '/api/'):
             super().log_message(fmt, *args)
 
 

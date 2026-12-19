@@ -119,6 +119,15 @@ def strip_html(html):
     return re.sub(r'[ \t]+', ' ', re.sub(r'\n\s*\n+', '\n\n', text)).strip()
 
 def web_search_core(query):
+    """SearXNG on :5002 when one is running (the old self-hosted setup), else
+    DuckDuckGo's HTML endpoint — the same backend the server's /api/web/search
+    uses, so agents can search on a plain install with no extra service."""
+    try:
+        return _searxng_search(query)
+    except (urllib.error.URLError, ConnectionError, TimeoutError):
+        return _ddg_search(query)
+
+def _searxng_search(query):
     url = 'http://127.0.0.1:5002/search?' + urllib.parse.urlencode({'q': query, 'format': 'json'})
     req = urllib.request.Request(url, headers={'Accept': 'application/json'})
     with urllib.request.urlopen(req, timeout=15) as resp:
@@ -128,6 +137,28 @@ def web_search_core(query):
         for r in data.get('results', [])[:8]
         if r.get('url') and r.get('title')
     ]
+
+def _ddg_search(query):
+    url = 'https://html.duckduckgo.com/html/?q=' + urllib.parse.quote(query)
+    req = urllib.request.Request(url, headers={
+        'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.5',
+        'Accept-Encoding': 'identity',
+    })
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        html = resp.read(256 * 1024).decode('utf-8', errors='replace')
+    titles   = re.findall(r'class="result__a"[^>]*href="([^"]*)"[^>]*>(.*?)</a>', html, re.DOTALL)
+    snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</(?:a|span|div)>', html, re.DOTALL)
+    results = []
+    for i, (href, raw_title) in enumerate(titles[:8]):
+        m = re.search(r'[?&]uddg=([^&"]+)', href)
+        real_url = urllib.parse.unquote(m.group(1)) if m else href
+        title    = re.sub(r'<[^>]+>', '', raw_title).strip()
+        snippet  = re.sub(r'<[^>]+>', '', snippets[i]).strip() if i < len(snippets) else ''
+        if real_url and title:
+            results.append({'title': title, 'url': real_url, 'snippet': snippet})
+    return results
 
 def web_fetch_core(url):
     err = safe_url(url)
@@ -981,6 +1012,23 @@ def flush_chunks(job_id, pending, emit=None):
             db.execute("UPDATE jobs SET output_log = output_log || ? WHERE id = ?", (lines, job_id))
     pending.clear()
 
+def ollama_http_error(e):
+    """str(HTTPError) is just 'HTTP Error 400: Bad Request'; Ollama puts the
+    actual reason in the JSON body as {"error": "..."}."""
+    msg = ''
+    try:
+        body = e.read().decode('utf-8', errors='replace')
+        try:
+            msg = json.loads(body).get('error') or body
+        except Exception:
+            msg = body
+    except Exception:
+        pass
+    return f'Ollama HTTP {e.code}: {(msg or e.reason or "").strip()}'
+
+def think_unsupported(err):
+    return 'does not support thinking' in (err or '')
+
 def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_ctx=0, work_root=None,
                     emit=None, is_cancelled=None, client_tool_names=None, request_client_tool=None,
                     unload_after=True, think=None, extra_options=None):
@@ -1022,6 +1070,7 @@ def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_
         content_parts = []
         tool_calls = []
         pending_chunks = []
+        stream_error = None
         try:
             opts = dict(extra_options or {})
             if num_ctx:
@@ -1051,6 +1100,9 @@ def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_
                         continue
                     try:
                         chunk = json.loads(line)
+                        if chunk.get('error'):
+                            stream_error = chunk['error']
+                            break
                         msg  = chunk.get('message', {})
                         text = msg.get('content', '')
                         if text:
@@ -1067,10 +1119,21 @@ def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_
                             tool_calls.extend(tcs)
                     except Exception:
                         pass
+        except urllib.error.HTTPError as e:
+            flush_chunks(job_id, pending_chunks, emit=emit)
+            err = ollama_http_error(e)
+            if think is not None and think_unsupported(err):
+                # Newer Ollama rejects `think` on models without a thinking
+                # mode (older versions silently ignored it): retry without.
+                think = None
+                continue
+            return None, err
         except Exception as e:
             flush_chunks(job_id, pending_chunks, emit=emit)
             return None, str(e)
         flush_chunks(job_id, pending_chunks, emit=emit)
+        if stream_error:
+            return None, f'Ollama: {stream_error}'
 
         content = ''.join(content_parts)
         if content:
@@ -1105,7 +1168,8 @@ def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_
                 result = exec_tool(name, args, allowed=allowed, work_root=work_root)
             _emit({'type': 'tool_call', 'stepIndex': step_idx, 'tool': name, 'result': result})
             content_result = result if isinstance(result, str) else json.dumps(result)
-            msgs.append({'role': 'tool', 'content': content_result})
+            # tool_name lets Ollama match results to calls when a model issues several.
+            msgs.append({'role': 'tool', 'content': content_result, 'tool_name': name})
 
     if unload_after:
         ollama_unload(ollama_ep, model)
@@ -1155,6 +1219,8 @@ def ollama_once(ollama_ep, model, messages, num_ctx=0):
         # Thinking models can burn the whole generation in `thinking` and leave
         # `content` empty; the answer (if any) is at the end of the thinking text.
         return ''.join(content) or ''.join(thinking), None
+    except urllib.error.HTTPError as e:
+        return None, ollama_http_error(e)
     except Exception as e:
         return None, str(e)
 
@@ -2188,6 +2254,13 @@ def main():
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT,  handle_signal)
     logger.info(f'Atlantis OS Worker — watching {DB_FILE}')
+    # The server creates the schema; the launcher starts us alongside it, so on
+    # a fresh install the tables may not exist yet. Wait rather than crash-loop.
+    while RUNNING:
+        with db_session() as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone():
+                break
+        time.sleep(1)
     with db_session() as db:
         db.execute("UPDATE jobs SET status='failed', error='Worker restarted while job was running' WHERE status='running'")
         db.execute("UPDATE jobs SET status='cancelled', error='Worker restarted while job was cancelling' WHERE status='cancelling'")
