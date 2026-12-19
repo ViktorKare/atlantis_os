@@ -2388,8 +2388,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         model             = body.get('model') or ''
         # The server decides the tools, from the surface and the agent's
         # saved permissions; tool lists sent by the browser are ignored.
+        surface = body.get('surface') or 'chat'
         try:
-            tools, client_tool_names = self._run_tools(body.get('surface') or 'chat', body.get('agent_id'))
+            tools, client_tool_names = self._run_tools(surface, body.get('agent_id'))
         except ValueError as e:
             self._json({'error': str(e)}, 400)
             return
@@ -2447,7 +2448,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                              request_client_tool=request_client_tool,
                              think=think, extra_options=extra_options, nudge=False)
                 engine_id, engine_model = agent_tools.engines.split_model(model)
-                if engine_id:
+                if agent_tools.new_loop_enabled(cfg, surface):
+                    if engine_id:
+                        engine = agent_tools.engines.find_engine(cfg, engine_id)
+                        provider, run_model, cred = (('engine', engine_model, engine) if engine
+                                                     else ('missing_engine', model, engine_id))
+                    else:
+                        provider, run_model, cred = 'ollama', model, agent_tools.resolve_ollama_endpoint(cfg)
+                    output, err = agent_tools.run_new_loop(
+                        provider, run_model, cred, messages, tools, 0, run_id, num_ctx=num_ctx, cfg=cfg, **hooks)
+                elif engine_id:
                     engine = agent_tools.engines.find_engine(cfg, engine_id)
                     if engine is None:
                         raise RuntimeError(f'No engine "{engine_id}" in Settings > Engines')
@@ -2459,8 +2469,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         num_ctx=num_ctx, unload_after=False, **hooks)
             except Exception as e:
                 output, err = None, str(e)
-            if output and err and err.startswith('Stopped after'):   # worker.STEP_LIMIT_ERROR
-                # Keep what the model did produce, and say why it stopped.
+            if output and err and err.startswith(('Stopped after', 'The model stopped because')):
+                # Step limit or output length: keep the partial answer, say why it stopped.
                 output, err = f'{output}\n\n_{err}_', None
             if err:
                 run['queue'].put({'type': 'error', 'message': err})

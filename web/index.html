@@ -635,6 +635,19 @@
           </div>
 
           <div class="settings-group">
+            <h3>Agent loop <span class="label-hint">(beta)</span></h3>
+            <p class="settings-hint">Where to use the new agent loop: one loop for every engine, with cancel that works at any point and old tool results shortened when a conversation outgrows the context window. Unticked places keep the classic loop.</p>
+            <div class="settings-field toggle-field"><label for="setting-loop-chat">Chat and Tasks</label><input type="checkbox" id="setting-loop-chat"></div>
+            <div class="settings-field toggle-field"><label for="setting-loop-brain">Brain</label><input type="checkbox" id="setting-loop-brain"></div>
+            <div class="settings-field toggle-field"><label for="setting-loop-editor">Code editor</label><input type="checkbox" id="setting-loop-editor"></div>
+            <div class="settings-field toggle-field"><label for="setting-loop-pipeline">Pipelines</label><input type="checkbox" id="setting-loop-pipeline"></div>
+            <div class="settings-field">
+              <label for="setting-agent-max-steps">Step limit <span class="label-hint">(model calls per run, new loop only)</span></label>
+              <input type="number" id="setting-agent-max-steps" min="1" max="50" step="1">
+            </div>
+          </div>
+
+          <div class="settings-group">
             <h3>Display</h3>
             <div class="settings-field toggle-field">
               <label for="setting-token-stats">Show token stats</label>

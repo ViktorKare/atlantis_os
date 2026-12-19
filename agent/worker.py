@@ -16,6 +16,7 @@ from logging_setup import setup_logging, install_crash_handler
 from edit_merge import merge_lazy_edit, MergeError, MergeRefusal
 import tool_registry
 import engines
+import loop as agent_loop
 logger = setup_logging('worker')
 install_crash_handler('worker', logger)
 
@@ -375,7 +376,7 @@ def http_request_core(url, method='GET', headers=None, body=None):
     except urllib.error.HTTPError as e:
         return {'status': e.code, 'body': e.read(262144).decode('utf-8', errors='replace')[:50000]}
 
-def run_command_core(command, cwd=None, timeout=60, work_root=None):
+def run_command_core(command, cwd=None, timeout=60, work_root=None, cancel=None):
     if cwd:
         work = pipe_path_safe(cwd, work_root)
     else:
@@ -393,17 +394,28 @@ def run_command_core(command, cwd=None, timeout=60, work_root=None):
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         proc = subprocess.Popen(['bash', '-c', command], cwd=str(work), stdin=subprocess.DEVNULL,
                                 stdout=out, stderr=err, start_new_session=True)
-        timed_out = False
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        timed_out = cancelled = False
+        deadline = time.monotonic() + timeout
+        while proc.poll() is None:
+            if cancel is not None and cancel.is_set():
+                cancelled = True
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+            try:
+                proc.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                pass
+        if timed_out or cancelled:
             _kill_group(proc)
         def tail(f):
             f.seek(0, os.SEEK_END)
             f.seek(max(0, f.tell() - 80000))
             return f.read().decode('utf-8', errors='replace')[-20000:]
         res = {'stdout': tail(out), 'stderr': tail(err)}
+    if cancelled:
+        return {'error': 'Command stopped because the run was cancelled', **res}
     if timed_out:
         return {'error': f'Command timed out after {timeout}s and was stopped', **res}
     return {'exit_code': proc.returncode, **res}
@@ -577,7 +589,7 @@ def _apply_model_merge(text, edit, instructions, default_model=None):
         return None, f'failed ({problem})'
     return merged, None
 
-def exec_tool(name, args, allowed=None, work_root=None):
+def exec_tool(name, args, allowed=None, work_root=None, cancel=None):
     if not isinstance(args, dict):
         args = {}
     name = tool_registry.canonical(name)
@@ -649,7 +661,7 @@ def exec_tool(name, args, allowed=None, work_root=None):
         elif name == 'run_command':
             if not args.get('command'):
                 return {'error': 'command is required'}
-            return run_command_core(args['command'], args.get('cwd'), args.get('timeout'), work_root)
+            return run_command_core(args['command'], args.get('cwd'), args.get('timeout'), work_root, cancel)
         elif name == 'browser_navigate':
             blocked = local_service_block(args.get('url', ''))
             if blocked:
@@ -811,8 +823,78 @@ def llm_once(provider, model, cred, msgs, num_ctx=0, json_mode=False, max_tokens
         return anthropic_once(cred, model, msgs, max_tokens=max_tokens)
     return ollama_once(cred, model, msgs, num_ctx=num_ctx, json_mode=json_mode)
 
-def llm_agentic(provider, model, cred, msgs, use_tools, step_idx, job_id, work_root=None, num_ctx=0):
+NEW_LOOP_SURFACES = ('chat', 'brain', 'editor', 'pipeline')
+
+def new_loop_enabled(cfg, surface):
+    """Settings > Agent loop: the surfaces that use loop.py instead of the
+    classic per-engine loops. Off everywhere unless switched on."""
+    on = (cfg or {}).get('newAgentLoop') or []
+    return surface in on if isinstance(on, list) else False
+
+class _BatchedEmit:
+    """Pipelines log events to the DB; write streamed chunks in batches of 20
+    (one transaction each), like the classic loop, and anything else at once."""
+    def __init__(self, job_id):
+        self.job_id, self.pending = job_id, []
+    def __call__(self, event):
+        if event.get('type') in ('step_chunk', 'step_thinking'):
+            self.pending.append(event)
+            if len(self.pending) >= 20:
+                self.flush()
+        else:
+            self.flush()
+            log_event(self.job_id, event)
+    def flush(self):
+        flush_chunks(self.job_id, self.pending)
+
+def adapter_for(provider, cred, num_ctx=0, cfg=None, model=''):
+    if provider == 'engine':
+        return agent_loop.OpenAIAdapter(cred, context_tokens=int((cfg or {}).get('engineContextTokens') or 0))
+    if provider == 'anthropic':
+        return agent_loop.AnthropicAdapter(cred)
+    return agent_loop.OllamaAdapter(cred, num_ctx=num_ctx)
+
+def run_new_loop(provider, model, cred, msgs, use_tools, step_idx, job_id, work_root=None, num_ctx=0,
+                 emit=None, is_cancelled=None, client_tool_names=None, request_client_tool=None,
+                 think=None, extra_options=None, nudge=True, unload_after=False, cfg=None):
+    """loop.run_agent with Atlantis's tools and hooks. Returns (text, error)
+    like the classic loops: error is None when the model finished."""
+    if provider == 'openai':
+        return None, OPENAI_UNSUPPORTED
+    if provider == 'missing_engine':
+        return None, f'No engine "{cred}" in Settings > Engines (model {model})'
+    batched = None
+    if emit is None:
+        emit = batched = _BatchedEmit(job_id)
+    cancel = agent_loop.CancelToken(is_cancelled or (lambda: job_cancel_requested(job_id)), interval=1.0)
+    adapter = adapter_for(provider, cred, num_ctx, cfg, model)
+    try:
+        max_steps = int((cfg or {}).get('agentMaxSteps') or MAX_AGENT_STEPS)
+    except (TypeError, ValueError):
+        max_steps = MAX_AGENT_STEPS
+    try:
+        res = agent_loop.run_agent(
+            adapter, model, msgs, use_tools or [],
+            lambda name, args, c: exec_tool(name, args, work_root=work_root, cancel=c),
+            emit=emit, cancel=cancel, client_tool_names=client_tool_names or (),
+            request_client_tool=request_client_tool, think=think, options=extra_options,
+            max_steps=max(1, min(50, max_steps)), nudge=nudge, step_idx=step_idx)
+    finally:
+        if batched:
+            batched.flush()
+        if unload_after and provider == 'ollama':
+            ollama_unload(cred, model)
+    if res.stop_reason == agent_loop.STOP_DONE:
+        return res.text, None
+    if res.stop_reason == agent_loop.STOP_CANCELLED:
+        return None, 'cancelled'
+    return (res.text or None), res.error
+
+def llm_agentic(provider, model, cred, msgs, use_tools, step_idx, job_id, work_root=None, num_ctx=0, cfg=None):
     """The agent loop on whatever resolve_llm picked. Returns (text, error)."""
+    if new_loop_enabled(cfg, 'pipeline'):
+        return run_new_loop(provider, model, cred, msgs, use_tools, step_idx, job_id,
+                            work_root=work_root, num_ctx=num_ctx, nudge=True, unload_after=True, cfg=cfg)
     if provider == 'openai':
         return None, OPENAI_UNSUPPORTED
     if provider == 'missing_engine':
@@ -1777,7 +1859,7 @@ def execute_job(job):
             provider, model, cred = resolve_llm(tier, msgs, router, cfg, pm_model)
             # Hardware floor, but an agent configured higher gets what it asked for
             return llm_agentic(provider, model, cred, msgs, use_tools, step_idx, job_id,
-                               work_root=work_root, num_ctx=max(base_ctx, agent_ctx or 0))
+                               work_root=work_root, num_ctx=max(base_ctx, agent_ctx or 0), cfg=cfg)
 
         def run_pm(msgs):
             provider, model, cred = resolve_llm(pm_tier, msgs, router, cfg, pm_model)
@@ -2328,7 +2410,7 @@ def execute_dynamic_job(job, pipeline, all_agents, cfg, router, base_ctx, pm_mod
         def run_llm(tier, msgs, use_tools, turn_idx, agent_ctx=0):
             provider, model, cred = resolve_llm(tier, msgs, router, cfg, pm_model)
             return llm_agentic(provider, model, cred, msgs, use_tools, turn_idx, job_id,
-                               work_root=work_root, num_ctx=max(base_ctx, agent_ctx or 0))
+                               work_root=work_root, num_ctx=max(base_ctx, agent_ctx or 0), cfg=cfg)
 
         def set_run_status(status, error=None):
             with db_session() as db:

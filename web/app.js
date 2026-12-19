@@ -306,6 +306,9 @@ function applyTheme(theme) {
 
 // ── Settings ──────────────────────────────────────────────────────────────────
 
+// Settings > Agent loop: surfaces that use the new loop (agent/loop.py).
+const AGENT_LOOP_SURFACES = ['chat', 'brain', 'editor', 'pipeline'];
+
 // Engines (Settings > Engines): OpenAI-compatible servers next to Ollama.
 function renderEngineRows(list) {
   const box = document.getElementById('engines-list');
@@ -361,6 +364,13 @@ function initSettingsForm() {
   const oaiKey = document.getElementById('setting-openai-key');
   if (oaiKey) oaiKey.value = settings.openaiApiKey || '';
   renderEngineRows(settings.engines || []);
+  const loopOn = Array.isArray(settings.newAgentLoop) ? settings.newAgentLoop : [];
+  for (const surface of AGENT_LOOP_SURFACES) {
+    const box = document.getElementById(`setting-loop-${surface}`);
+    if (box) box.checked = loopOn.includes(surface);
+  }
+  const maxSteps = document.getElementById('setting-agent-max-steps');
+  if (maxSteps) maxSteps.value = settings.agentMaxSteps || 10;
   const pmSel = document.getElementById('setting-pipeline-model');
   if (pmSel) {
     pmSel.innerHTML = models.map(m =>
@@ -464,6 +474,9 @@ document.getElementById('save-settings-btn').addEventListener('click', () => {
   settings.anthropicApiKey       = document.getElementById('setting-anthropic-key')?.value  ?? '';
   settings.openaiApiKey          = document.getElementById('setting-openai-key')?.value     ?? '';
   settings.engines               = readEngineRows();
+  settings.newAgentLoop          = AGENT_LOOP_SURFACES.filter(s => document.getElementById(`setting-loop-${s}`)?.checked);
+  const maxStepsVal = parseInt(document.getElementById('setting-agent-max-steps')?.value, 10);
+  settings.agentMaxSteps         = Number.isNaN(maxStepsVal) ? 10 : Math.max(1, Math.min(50, maxStepsVal));
   settings.codeServerUrl         = document.getElementById('setting-code-server-url')?.value.trim() || CODE_SERVER_DEFAULT;
   settings.defaultAgentId        = document.getElementById('setting-default-agent')?.value || '';
   settings.defaultAgentIdFallback = document.getElementById('setting-default-agent-fallback')?.value || '';
