@@ -3001,11 +3001,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                                'os': row['os'], 'gpu_arch': row['gpu_arch']})
         self._json(self._local_sysinfo())
 
-    def _hub_fetch(self, url):
-        req = urllib.request.Request(url, headers={
+    def _hub_fetch(self, url, htmx=False):
+        headers = {
             'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0',
             'Accept': 'text/html', 'Accept-Encoding': 'identity',
-        })
+        }
+        if htmx:
+            headers['HX-Request'] = 'true'
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=15) as resp:
             return resp.read(2 * 1024 * 1024).decode('utf-8', errors='replace')
 
@@ -3016,14 +3019,22 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         page = params.get('p', ['1'])[0]
         cap  = params.get('c', [''])[0].strip()
         sort = params.get('o', [''])[0].strip()
-        hub_params = {'q': q, 'p': page}
-        if cap:
-            hub_params['c'] = cap
-        if sort == 'newest':  # only value the hub honours; default is "featured"
-            hub_params['o'] = sort
+        # The hub paginates with `page` (it was `p`), and only serves pages
+        # past the first to htmx requests — a plain GET of ?page=N returns
+        # page 1 again. Unless the user picked the "cloud" filter, add
+        # `c=local` to drop cloud-only models (they can't run on this
+        # hardware); it combines with a capability filter.
+        hub_params = [('q', q), ('page', page)]
+        if cap != 'cloud':
+            hub_params.append(('c', 'local'))
+        if cap and cap != 'local':
+            hub_params.append(('c', cap))
+        if sort == 'newest':  # default is "featured"
+            hub_params.append(('o', sort))
         try:
             html = self._hub_fetch('https://ollama.com/search?' +
-                                   urllib.parse.urlencode(hub_params))
+                                   urllib.parse.urlencode(hub_params),
+                                   htmx=True)
         except Exception as e:
             return self._json({'query': q, 'models': [], 'error': str(e)}, 502)
         self._json({'query': q, 'page': int(page or 1), 'models': parse_hub_search(html)})
