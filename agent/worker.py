@@ -384,14 +384,44 @@ def run_command_core(command, cwd=None, timeout=60, work_root=None):
         timeout = max(1, min(int(timeout or 60), 120))
     except (TypeError, ValueError):
         timeout = 60
-    try:
-        r = subprocess.run(['bash', '-c', command], cwd=str(work),
-                           capture_output=True, text=True, timeout=timeout)
-        return {'exit_code': r.returncode,
-                'stdout': r.stdout[-20000:], 'stderr': r.stderr[-20000:]}
-    except subprocess.TimeoutExpired as e:
-        return {'error': f'Command timed out after {timeout}s',
-                'stdout': (e.stdout or '')[-20000:], 'stderr': (e.stderr or '')[-20000:]}
+    # Own process group, output to temp files instead of pipes: a command that
+    # leaves a background process running (`npm run dev &`) would otherwise
+    # hold the pipe open and block this call long after the timeout.
+    import tempfile
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(['bash', '-c', command], cwd=str(work), stdin=subprocess.DEVNULL,
+                                stdout=out, stderr=err, start_new_session=True)
+        timed_out = False
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_group(proc)
+        def tail(f):
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 80000))
+            return f.read().decode('utf-8', errors='replace')[-20000:]
+        res = {'stdout': tail(out), 'stderr': tail(err)}
+    if timed_out:
+        return {'error': f'Command timed out after {timeout}s and was stopped', **res}
+    return {'exit_code': proc.returncode, **res}
+
+def _kill_group(proc):
+    if not hasattr(os, 'killpg'):   # Windows
+        proc.kill()
+        proc.wait()
+        return
+    import signal as _signal
+    for sig in (_signal.SIGTERM, _signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+        try:
+            proc.wait(timeout=3)
+            return
+        except subprocess.TimeoutExpired:
+            continue
 
 # ── Browser tools (Playwright, lazy singleton per process) ────────────────────
 
@@ -520,6 +550,8 @@ def _apply_model_merge(text, edit, instructions):
         user += f'\n\nINTENT: {instructions}'
     messages = [{'role': 'system', 'content': APPLY_SYSTEM_PROMPT},
                 {'role': 'user', 'content': user}]
+    if provider == 'openai':
+        return None, 'skipped (the OpenAI provider is not supported yet)'
     if provider == 'anthropic':
         key = cfg.get('anthropic_api_key', '')
         if not key:
@@ -538,6 +570,8 @@ def _apply_model_merge(text, edit, instructions):
     return merged, None
 
 def exec_tool(name, args, allowed=None, work_root=None):
+    if not isinstance(args, dict):
+        args = {}
     if allowed is not None and name not in allowed:
         return {'error': f'Tool not permitted for this agent: {name}'}
     root = Path(work_root) if work_root else get_fs_root()
@@ -583,7 +617,7 @@ def exec_tool(name, args, allowed=None, work_root=None):
             if note:
                 result['note'] = note
             return result
-        elif name == 'list_files':
+        elif name in ('list_files', 'list_dir'):   # list_dir: the web app's name
             p = pipe_path_safe(args.get('path', str(root)), work_root)
             entries = [{'name': e.name, 'type': 'dir' if e.is_dir() else 'file'}
                        for e in sorted(p.iterdir())]
@@ -749,6 +783,9 @@ def estimate_tier(messages):
         return 'fast'
     return 'smart'
 
+OPENAI_UNSUPPORTED = ('The OpenAI provider is not supported yet. '
+                      'Pick an Ollama or Anthropic model tier for this agent.')
+
 def resolve_llm(tier, messages, router, cfg, default_model):
     """Returns (provider, model, endpoint_or_apikey)."""
     if tier == 'auto':
@@ -907,6 +944,8 @@ def ask_orchestrator(pipeline, roster_agents, turns, workspace_diff, router, cfg
     last_err = None
     for _ in range(3):
         provider, model, cred = resolve_llm(pm_tier, msgs, router, cfg, pm_model)
+        if provider == 'openai':
+            return None, OPENAI_UNSUPPORTED
         if provider == 'anthropic':
             raw, err = anthropic_once(cred, model, msgs)
         else:
@@ -1111,9 +1150,42 @@ def ollama_http_error(e):
 def think_unsupported(err):
     return 'does not support thinking' in (err or '')
 
+MAX_AGENT_STEPS = 10
+STEP_LIMIT_ERROR = (f'Stopped after {MAX_AGENT_STEPS} model calls without finishing '
+                    '(step limit). The task may be only partly done.')
+
+def tool_result_cap(num_ctx=0):
+    """Most characters of one tool result the model gets to see. With a small
+    context, a single web page would otherwise push the task out of it."""
+    return 12000 if not num_ctx else max(2000, min(12000, num_ctx))
+
+def tool_result_text(result, cap):
+    text = result if isinstance(result, str) else json.dumps(result)
+    if len(text) > cap:
+        text = (text[:cap] + f'\n[... cut: the result was {len(text)} characters, '
+                f'only the first {cap} are shown. Ask for a smaller part if you need more.]')
+    return text
+
+def parse_tool_args(args):
+    """(dict, None) or (None, error result) for a tool call's arguments."""
+    if isinstance(args, dict):
+        return args, None
+    if args in (None, ''):
+        return {}, None
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args)
+        except ValueError as e:
+            return None, {'error': f'The arguments were not valid JSON ({e}). '
+                                   'Call the tool again with a JSON object.',
+                          'raw': args[:500]}
+        if isinstance(parsed, dict):
+            return parsed, None
+    return None, {'error': 'The arguments must be a JSON object.'}
+
 def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_ctx=0, work_root=None,
                     emit=None, is_cancelled=None, client_tool_names=None, request_client_tool=None,
-                    unload_after=True, think=None, extra_options=None):
+                    unload_after=True, think=None, extra_options=None, nudge=True):
     """Agentic loop: call Ollama, execute tool calls, repeat until done.
     `use_tools` is the list of tool defs this agent may use (empty/None = no tools).
     Logs step_chunk, step_thinking and tool_call events. Returns (output_text, error).
@@ -1136,6 +1208,11 @@ def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_
     - extra_options (dict): merged into the Ollama `options` object alongside
       num_ctx — e.g. {'temperature':..., 'top_p':...} from a Chat/Task agent's
       settings, which pipelines never pass.
+    - nudge (bool): when the model answers with text only on its first turn,
+      ask it once to act with the tools. Pipelines want this; chat callers pass
+      False, where a text answer is often the right answer.
+    Returns (output, STEP_LIMIT_ERROR) when the step limit is hit, so callers
+    see that the run did not finish.
     """
     _emit = emit or (lambda e: log_event(job_id, e))
     _is_cancelled = is_cancelled or (lambda: job_cancel_requested(job_id))
@@ -1145,10 +1222,12 @@ def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_
     all_thinking = []
     tools = use_tools or []
     allowed = {t['function']['name'] for t in tools}
-    nudged = False
+    nudged = not nudge
+    finished = False
+    cap = tool_result_cap(num_ctx)
     last_cancel_check = time.monotonic()
 
-    for _ in range(10):
+    for _ in range(MAX_AGENT_STEPS):
         content_parts = []
         tool_calls = []
         pending_chunks = []
@@ -1229,6 +1308,7 @@ def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_
                     'Please now execute the plan using the available tools. '
                     'Call the tools directly — do not describe what you will do.'})
                 continue
+            finished = True
             break
 
         msgs.append({'role': 'assistant', 'content': content, 'tool_calls': tool_calls})
@@ -1240,25 +1320,27 @@ def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_
         for tc in tool_calls:
             fn   = tc.get('function', {})
             name = fn.get('name', '')
-            args = fn.get('arguments', {})
-            if isinstance(args, str):
-                try: args = json.loads(args)
-                except Exception: args = {}
-            if name in client_tool_names:
+            args, result = parse_tool_args(fn.get('arguments', {}))
+            if result is not None:
+                pass   # bad arguments: the error goes back to the model
+            elif name in client_tool_names:
                 result = request_client_tool(name, args)
             else:
                 result = exec_tool(name, args, allowed=allowed, work_root=work_root)
             _emit({'type': 'tool_call', 'stepIndex': step_idx, 'tool': name, 'result': result})
-            content_result = result if isinstance(result, str) else json.dumps(result)
-            # tool_name lets Ollama match results to calls when a model issues several.
-            msgs.append({'role': 'tool', 'content': content_result, 'tool_name': name})
+            # tool_name / tool_call_id let the engine match results to calls
+            # when a model issues several.
+            tool_msg = {'role': 'tool', 'content': tool_result_text(result, cap), 'tool_name': name}
+            if tc.get('id'):
+                tool_msg['tool_call_id'] = tc['id']
+            msgs.append(tool_msg)
 
     if unload_after:
         ollama_unload(ollama_ep, model)
     final = '\n\n'.join(filter(None, all_output))
     # Thinking models can exhaust the generation in the thinking channel and
     # leave content empty — the tail of the reasoning beats returning nothing.
-    return final or ''.join(all_thinking), None
+    return final or ''.join(all_thinking), (None if finished else STEP_LIMIT_ERROR)
 
 def ollama_unload(ollama_ep, model):
     """Tell Ollama to evict the model from VRAM immediately."""
@@ -1335,8 +1417,10 @@ def anthropic_agentic(api_key, model, messages, use_tools, step_idx, job_id, wor
     tools = to_anthropic_tools(use_tools)
     allowed = {t['name'] for t in tools}
     all_output = []
+    finished = False
+    cap = tool_result_cap()
 
-    for _ in range(10):
+    for _ in range(MAX_AGENT_STEPS):
         body = {'model': model, 'max_tokens': 8192, 'messages': ant_msgs, 'stream': True}
         if system_text:
             body['system'] = system_text
@@ -1403,25 +1487,27 @@ def anthropic_agentic(api_key, model, messages, use_tools, step_idx, job_id, wor
                 all_output.append(text_out)
             elif b['type'] == 'tool_use':
                 raw_input = ''.join(b.get('parts', []))
-                try: inp = json.loads(raw_input)
-                except Exception: inp = {}
-                tool_uses.append({'id': b['id'], 'name': b['name'], 'input': inp})
-                ant_content.append({'type': 'tool_use', 'id': b['id'], 'name': b['name'], 'input': inp})
+                inp, bad = parse_tool_args(raw_input)
+                tool_uses.append({'id': b['id'], 'name': b['name'], 'input': inp or {}, 'bad': bad})
+                ant_content.append({'type': 'tool_use', 'id': b['id'], 'name': b['name'], 'input': inp or {}})
 
         if not tool_uses:
+            finished = True
             break
 
         ant_msgs.append({'role': 'assistant', 'content': ant_content})
         tool_results = []
         for tu in tool_uses:
-            result = exec_tool(tu['name'], tu['input'], allowed=allowed, work_root=work_root)
+            result = tu['bad'] or exec_tool(tu['name'], tu['input'], allowed=allowed, work_root=work_root)
             log_event(job_id, {'type': 'tool_call', 'stepIndex': step_idx,
                                 'tool': tu['name'], 'result': result})
+            is_error = isinstance(result, dict) and 'error' in result
             tool_results.append({'type': 'tool_result', 'tool_use_id': tu['id'],
-                                  'content': json.dumps(result)})
+                                  'content': tool_result_text(result, cap),
+                                  **({'is_error': True} if is_error else {})})
         ant_msgs.append({'role': 'user', 'content': tool_results})
 
-    return '\n\n'.join(filter(None, all_output)), None
+    return '\n\n'.join(filter(None, all_output)), (None if finished else STEP_LIMIT_ERROR)
 
 def anthropic_once(api_key, model, messages, max_tokens=1024):
     """Non-streaming Anthropic call for PM review (and apply-model merges, which pass a
@@ -1614,6 +1700,8 @@ def execute_job(job):
 
         def run_llm(tier, msgs, use_tools, step_idx, agent_ctx=0):
             provider, model, cred = resolve_llm(tier, msgs, router, cfg, pm_model)
+            if provider == 'openai':
+                return None, OPENAI_UNSUPPORTED
             if provider == 'anthropic':
                 return anthropic_agentic(cred, model, msgs, use_tools, step_idx, job_id, work_root=work_root)
             # Hardware floor, but an agent configured higher gets what it asked for
@@ -1622,6 +1710,8 @@ def execute_job(job):
 
         def run_pm(msgs):
             provider, model, cred = resolve_llm(pm_tier, msgs, router, cfg, pm_model)
+            if provider == 'openai':
+                return None, OPENAI_UNSUPPORTED
             if provider == 'anthropic':
                 return anthropic_once(cred, model, msgs)
             pm_ctx = (pm_agent or {}).get('context_len') or 0
@@ -2169,6 +2259,8 @@ def execute_dynamic_job(job, pipeline, all_agents, cfg, router, base_ctx, pm_mod
 
         def run_llm(tier, msgs, use_tools, turn_idx, agent_ctx=0):
             provider, model, cred = resolve_llm(tier, msgs, router, cfg, pm_model)
+            if provider == 'openai':
+                return None, OPENAI_UNSUPPORTED
             if provider == 'anthropic':
                 return anthropic_agentic(cred, model, msgs, use_tools, turn_idx, job_id, work_root=work_root)
             return ollama_agentic(cred, model, msgs, use_tools, turn_idx, job_id,

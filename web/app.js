@@ -1163,8 +1163,7 @@ async function runTask(id) {
   const msgs = [];
   const toolPerms  = agent?.tools && Object.values(agent.tools).some(Boolean) ? agent.tools : null;
   const tools      = buildTools(toolPerms);
-  const manifest   = buildToolManifest(toolPerms);
-  const taskSysParts = [settings.agentPrePrompt?.trim(), agent?.systemPrompt?.trim(), manifest].filter(Boolean);
+  const taskSysParts = [settings.agentPrePrompt?.trim(), agent?.systemPrompt?.trim()].filter(Boolean);
   if (taskSysParts.length) msgs.push({ role: 'system', content: taskSysParts.join('\n\n') });
   msgs.push({ role: 'user', content: prompt });
 
@@ -1711,37 +1710,6 @@ function buildTools(toolPerms) {
   return out;
 }
 
-function buildToolManifest(toolPerms) {
-  if (!toolPerms || !Object.values(toolPerms).some(Boolean)) return '';
-  const lines = [
-    '## Tools available',
-    'If you need to call a tool, use an action block:',
-    '```action', '{"tool":"TOOL_NAME","params":{...}}', '```',
-  ];
-  lines.push('- **ask_user** `{"question":"<text>","options":["A","B"],"allow_multiple":false,"allow_free_text":true}` — ask the user a clarifying question; blocks until answered');
-  if (toolPerms.files) {
-    lines.push('- **read_file** `{"path":"<rel-path>"}` — read a file');
-    lines.push('- **write_file** `{"path":"<rel-path>","content":"<text>"}` — write a file');
-    lines.push('- **edit_file** `{"path":"<rel-path>","edit":"<new region content>"}` — write the NEW version of just the changing region; skip unchanged spans with a "// ... existing code ..." line and start/end each region with 1-3 unchanged anchor lines copied from the file.');
-    lines.push('- **list_dir** `{"path":"<rel-path>"}` — list directory');
-    lines.push('- **search_files** `{"pattern":"<regex>","path":"<dir>"}` — search file contents recursively');
-  }
-  if (toolPerms.web) {
-    lines.push('- **web_search** `{"query":"<terms>"}` — search the web');
-    lines.push('- **web_fetch** `{"url":"<url>"}` — fetch a URL');
-    lines.push('- **http_request** `{"url":"<url>","method":"POST","body":"<json>"}` — call an API (localhost allowed)');
-  }
-  if (toolPerms.shell) {
-    lines.push('- **run_command** `{"command":"<bash>"}` — run a shell command, returns exit code + output');
-  }
-  if (toolPerms.browser) {
-    lines.push('- **browser_navigate** `{"url":"<url>"}` — open a page in headless Chromium, returns text + numbered elements');
-    lines.push('- **browser_click** `{"ref":<n>}` / **browser_type** `{"ref":<n>,"text":"<text>","submit":true}` — interact via element refs');
-    lines.push('- **browser_snapshot** `{}` / **browser_console** `{}` / **browser_screenshot** `{"path":"<file.png>"}`');
-  }
-  return lines.join('\n');
-}
-
 async function askUserClientTool(targetWindow, name, params) {
   if (name !== 'ask_user') return `Error: unknown tool: ${name}`;
   if (!targetWindow) {
@@ -1830,7 +1798,6 @@ async function send() {
 
   const toolPerms = agent?.tools && Object.values(agent.tools).some(Boolean) ? agent.tools : null;
   const tools     = buildTools(toolPerms);
-  const manifest  = buildToolManifest(toolPerms);
 
   const apiMessages = [];
   let workspaceRoot = '';
@@ -1841,7 +1808,6 @@ async function send() {
     settings.chatPrePrompt?.trim(),
     agent ? settings.agentPrePrompt?.trim() : '',
     sysText,
-    manifest,
     workspaceRoot ? `WORKSPACE ROOT: ${workspaceRoot} — every file path MUST start with this prefix.` : '',
     pinnedSkill ? pinnedSkill.instructions : '',
   ].filter(Boolean);
@@ -5004,8 +4970,11 @@ async function sendHomeBrainMessage(text) {
   brainAbort = new AbortController();
   let full = '';
 
+  // Brain changes files only through its confirm cards (```action blocks),
+  // so it gets no tool that writes directly.
   const brainToolPerms = { files: true, web: true };
-  const brainTools     = buildTools(brainToolPerms);
+  const brainTools     = buildTools(brainToolPerms)
+    .filter(t => !['write_file', 'edit_file'].includes(t.function.name));
 
   let toolWrap = null;
   let toolIdx  = 0;
