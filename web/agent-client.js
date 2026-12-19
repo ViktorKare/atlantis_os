@@ -8,15 +8,17 @@
 // ai-panel.js (an ES module that already reaches other app.js globals like
 // escHtml/api the same way) can call these as bare globals.
 
+// surface ('chat', 'brain' or 'editor') and agentId tell the server which
+// tools the run gets; the server owns the tool list (agent/tool_registry.py).
 async function runAgentTurn({
-  messages, tools, model, numCtx, extraOptions, think, clientToolNames,
+  messages, surface, agentId, model, numCtx, extraOptions, think,
   signal, onChunk, onThinking, onToolEvent, onClientTool,
 }) {
-  const startBody = { messages, tools, model };
+  const startBody = { messages, model, surface: surface || 'chat' };
+  if (agentId) startBody.agent_id = agentId;
   if (numCtx) startBody.num_ctx = numCtx;
   if (extraOptions && Object.keys(extraOptions).length) startBody.options = extraOptions;
   if (typeof think === 'boolean') startBody.think = think;
-  if (clientToolNames && clientToolNames.size) startBody.client_tool_names = [...clientToolNames];
 
   const { run_id } = await api('POST', '/api/agent/runs', startBody);
 

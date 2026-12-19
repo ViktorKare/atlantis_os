@@ -1,29 +1,10 @@
 import { mergeLazyEdit, stripFence, applyOutputProblem, suspiciousRewrite } from './edit-merge.js';
 
-const CODE_TOOL_DEFS = {
-  read_file:    { type:'function', function:{ name:'read_file',    description:'Read the contents of a file', parameters:{ type:'object', properties:{ path:{ type:'string' } }, required:['path'] } } },
-  list_dir:     { type:'function', function:{ name:'list_dir',     description:'List directory contents', parameters:{ type:'object', properties:{ path:{ type:'string' } }, required:[] } } },
-  search_files: { type:'function', function:{ name:'search_files', description:'Search file contents recursively (regex or literal)', parameters:{ type:'object', properties:{ pattern:{ type:'string' }, path:{ type:'string' } }, required:['pattern'] } } },
-  run_command:  { type:'function', function:{ name:'run_command',  description:'Run a bash command in the code root; returns exit code, stdout, stderr (timeout max 120s)', parameters:{ type:'object', properties:{ command:{ type:'string' }, cwd:{ type:'string' }, timeout:{ type:'integer' } }, required:['command'] } } },
-  propose_edit:     { type:'function', function:{ name:'propose_edit',     description:'Edit a file by writing the NEW version of just the region you are changing. Use a comment line containing "..." (e.g. "// ... existing code ...") for unchanged spans — everything you skip is kept as-is. START and END each region with 1-3 unchanged lines copied from the file; these anchor lines locate the region (close-enough copies are fine). For a pure insertion, include the existing line above AND below the insertion point. Separate multiple changed regions with a "..." marker line. Write only what the region should look like after the edit. Shown to the user as a reviewable diff, not applied immediately unless auto-accept is on.', parameters:{ type:'object', properties:{ path:{ type:'string' }, edit:{ type:'string' }, instructions:{ type:'string', description:'One short sentence describing the intent of the change' } }, required:['path','edit'] } } },
-  propose_new_file: { type:'function', function:{ name:'propose_new_file', description:'Propose creating a new file with the given content. Shown to the user as a reviewable diff against an empty file, not applied immediately unless auto-accept is on.', parameters:{ type:'object', properties:{ path:{ type:'string' }, content:{ type:'string' } }, required:['path','content'] } } },
-  propose_rewrite:  { type:'function', function:{ name:'propose_rewrite',  description:'Propose replacing the ENTIRE contents of an existing file with new content. content REPLACES the file byte-for-byte — it must be the complete file, unchanged parts included in full. Never write a placeholder/comment like "rest of the file stays the same" instead of the actual unchanged content: there is no such thing as "the rest" here, anything not literally in content is deleted. If you are only changing a small part of a large file, use propose_edit instead — rarely is a full rewrite the right tool. Always shown to the user for manual review, regardless of auto-accept. Set confirm_large_deletion:true only if you are intentionally removing most of the file\'s content.', parameters:{ type:'object', properties:{ path:{ type:'string' }, content:{ type:'string' }, confirm_large_deletion:{ type:'boolean' } }, required:['path','content'] } } },
-  ask_user:     { type:'function', function:{ name:'ask_user',     description:'Ask the user a clarifying question with clickable options and/or free text. Blocks until they answer.', parameters:{ type:'object', properties:{ question:{ type:'string' }, options:{ type:'array', items:{ type:'string' } }, allow_multiple:{ type:'boolean' }, allow_free_text:{ type:'boolean' } }, required:['question'] } } },
-};
-
-function buildCodeTools(toolPerms) {
-  if (!toolPerms) return [];
-  const out = [CODE_TOOL_DEFS.ask_user];
-  if (toolPerms.files) out.push(CODE_TOOL_DEFS.read_file, CODE_TOOL_DEFS.list_dir, CODE_TOOL_DEFS.search_files, CODE_TOOL_DEFS.propose_edit, CODE_TOOL_DEFS.propose_new_file, CODE_TOOL_DEFS.propose_rewrite);
-  if (toolPerms.shell) out.push(CODE_TOOL_DEFS.run_command);
-  return out;
-}
-
 function buildCodeToolManifest(toolPerms) {
   if (!toolPerms) return '';
   const lines = ['## Tools available', 'ask_user is always available to pause and ask the user a question.'];
   if (toolPerms.files) {
-    lines.push('- **read_file**, **list_dir**, **search_files** — read-only, run immediately');
+    lines.push('- **read_file**, **list_files**, **search_files** — read-only, run immediately');
     lines.push('- **propose_edit** / **propose_new_file** — edits are shown to the user for review, not applied immediately unless auto-accept is on. propose_edit takes the NEW content of the changed region: skip unchanged spans with a "// ... existing code ..." line, and start/end each region with 1-3 unchanged anchor lines copied from the file.');
     lines.push('- **propose_rewrite** — replaces a whole existing file; content must be the COMPLETE file, never a placeholder for unchanged parts. Rarely needed — prefer propose_edit for anything short of a full rewrite.');
   }
@@ -329,7 +310,6 @@ export function createChatPane(bodyEl, { aiProvider, fileProvider, getFocusedEdi
     const agent = agentSelect.value ? agentsList.find(a => a.id === agentSelect.value) : null;
     const model = agent?.model || modelSelect.value;
     const toolPerms = agent?.tools && Object.values(agent.tools).some(Boolean) ? agent.tools : null;
-    const tools    = buildCodeTools(toolPerms);
     const manifest = buildCodeToolManifest(toolPerms);
     const skillForThisMessage = pinnedSkill;
     if (skillForThisMessage) appendSkillBanner(skillForThisMessage);
@@ -362,9 +342,9 @@ export function createChatPane(bodyEl, { aiProvider, fileProvider, getFocusedEdi
     try {
       const { content, error } = await runAgentTurn({
         messages: apiMessages,
-        tools,
+        surface: 'editor',
+        agentId: agent?.id,
         model,
-        clientToolNames: new Set(['ask_user', 'propose_edit', 'propose_new_file', 'propose_rewrite']),
         signal: runAbort.signal,
         onChunk(chunk) {
           if (thinkingTimer) { clearInterval(thinkingTimer); thinkingTimer = null; }

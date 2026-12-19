@@ -14,6 +14,7 @@ RUNNING  = True
 sys.path.insert(0, str(BASE_DIR.parent))
 from logging_setup import setup_logging, install_crash_handler
 from edit_merge import merge_lazy_edit, MergeError, MergeRefusal
+import tool_registry
 logger = setup_logging('worker')
 install_crash_handler('worker', logger)
 
@@ -572,6 +573,7 @@ def _apply_model_merge(text, edit, instructions):
 def exec_tool(name, args, allowed=None, work_root=None):
     if not isinstance(args, dict):
         args = {}
+    name = tool_registry.canonical(name)
     if allowed is not None and name not in allowed:
         return {'error': f'Tool not permitted for this agent: {name}'}
     root = Path(work_root) if work_root else get_fs_root()
@@ -617,7 +619,7 @@ def exec_tool(name, args, allowed=None, work_root=None):
             if note:
                 result['note'] = note
             return result
-        elif name in ('list_files', 'list_dir'):   # list_dir: the web app's name
+        elif name == 'list_files':
             p = pipe_path_safe(args.get('path', str(root)), work_root)
             entries = [{'name': e.name, 'type': 'dir' if e.is_dir() else 'file'}
                        for e in sorted(p.iterdir())]
@@ -1055,68 +1057,9 @@ def detect_num_ctx(cfg):
 
 # ── LLM calls ─────────────────────────────────────────────────────────────────
 
-def _tool(name, description, required, properties):
-    return {'type': 'function', 'function': {
-        'name': name, 'description': description,
-        'parameters': {'type': 'object', 'required': required, 'properties': properties}}}
-
-PIPELINE_TOOLS = [
-    _tool('read_file', 'Read the contents of a file.',
-          ['path'], {'path': {'type': 'string'}}),
-    _tool('write_file', 'Write content to a file, creating it if needed. Overwrites the whole file — prefer edit_file for small changes.',
-          ['path', 'content'], {'path': {'type': 'string'}, 'content': {'type': 'string'}}),
-    _tool('edit_file',
-          'Edit a file by writing the NEW version of just the region you are changing. Use a '
-          'comment line containing "..." (e.g. "// ... existing code ...") for unchanged spans — '
-          'everything you skip is kept as-is. START and END each region with 1-3 unchanged lines '
-          'copied from the file; these anchor lines locate the region (close-enough copies are '
-          'fine). For a pure insertion, include the existing line above AND below the insertion '
-          'point. Separate multiple changed regions with a "..." marker line. Write only what the '
-          'region should look like after the edit.',
-          ['path', 'edit'],
-          {'path': {'type': 'string'}, 'edit': {'type': 'string'},
-           'instructions': {'type': 'string', 'description': 'One short sentence describing the intent of the change'}}),
-    _tool('list_files', 'List files and directories at a path.',
-          ['path'], {'path': {'type': 'string'}}),
-    _tool('search_files', 'Search file contents recursively under a directory. Pattern is a regex (falls back to literal text). Returns file, line number, and matching line.',
-          ['pattern'], {'pattern': {'type': 'string'}, 'path': {'type': 'string', 'description': 'Directory to search (default: workspace root)'}}),
-    _tool('web_search', 'Search the web and return titles, URLs, and snippets.',
-          ['query'], {'query': {'type': 'string'}}),
-    _tool('web_fetch', 'Fetch the text content of a URL.',
-          ['url'], {'url': {'type': 'string'}}),
-    _tool('http_request', 'Make an HTTP request (any method, headers, body) and return status and body. Works against localhost — use it to test APIs and servers.',
-          ['url'], {'url': {'type': 'string'}, 'method': {'type': 'string'},
-                    'headers': {'type': 'object'}, 'body': {'type': 'string'}}),
-    _tool('run_command', 'Run a bash command and return exit code, stdout, and stderr. Times out after `timeout` seconds (max 120).',
-          ['command'], {'command': {'type': 'string'},
-                        'cwd': {'type': 'string', 'description': 'Working directory (default: workspace root)'},
-                        'timeout': {'type': 'integer'}}),
-    _tool('browser_navigate', 'Open a URL in a headless browser. Returns page title, visible text, and numbered interactive elements.',
-          ['url'], {'url': {'type': 'string'}}),
-    _tool('browser_snapshot', 'Re-read the current browser page: title, visible text, and numbered interactive elements.',
-          [], {}),
-    _tool('browser_click', 'Click an element by its ref number from the latest snapshot. Returns a fresh snapshot.',
-          ['ref'], {'ref': {'type': 'integer'}}),
-    _tool('browser_type', 'Type text into an input by its ref number. Set submit=true to press Enter after. Returns a fresh snapshot.',
-          ['ref', 'text'], {'ref': {'type': 'integer'}, 'text': {'type': 'string'}, 'submit': {'type': 'boolean'}}),
-    _tool('browser_console', 'Return recent browser console messages and page errors — check after interactions to catch JS errors.',
-          [], {}),
-    _tool('browser_screenshot', 'Save a PNG screenshot of the current page to a file path.',
-          [], {'path': {'type': 'string'}, 'full_page': {'type': 'boolean'}}),
-]
-
-TOOL_GROUPS = {
-    'files':   ['read_file', 'write_file', 'edit_file', 'list_files', 'search_files'],
-    'web':     ['web_search', 'web_fetch', 'http_request'],
-    'shell':   ['run_command'],
-    'browser': ['browser_navigate', 'browser_snapshot', 'browser_click',
-                'browser_type', 'browser_console', 'browser_screenshot'],
-}
-
 def build_tools(perms):
-    """Ollama-format tool defs for an agent's tools config, e.g. {'files': true, 'shell': true}."""
-    names = {n for g, ns in TOOL_GROUPS.items() if (perms or {}).get(g) for n in ns}
-    return [t for t in PIPELINE_TOOLS if t['function']['name'] in names]
+    """Tool defs for a pipeline step's agent, e.g. perms={'files': True, 'shell': True}."""
+    return tool_registry.toolset('pipeline', perms)
 
 def flush_chunks(job_id, pending, emit=None):
     """Write accumulated step_chunk events to the DB in one transaction (default,
@@ -1321,6 +1264,8 @@ def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_
             fn   = tc.get('function', {})
             name = fn.get('name', '')
             args, result = parse_tool_args(fn.get('arguments', {}))
+            if result is None:
+                args, result = tool_registry.validate_args(name, args)
             if result is not None:
                 pass   # bad arguments: the error goes back to the model
             elif name in client_tool_names:
@@ -1488,6 +1433,8 @@ def anthropic_agentic(api_key, model, messages, use_tools, step_idx, job_id, wor
             elif b['type'] == 'tool_use':
                 raw_input = ''.join(b.get('parts', []))
                 inp, bad = parse_tool_args(raw_input)
+                if bad is None:
+                    inp, bad = tool_registry.validate_args(b['name'], inp)
                 tool_uses.append({'id': b['id'], 'name': b['name'], 'input': inp or {}, 'bad': bad})
                 ant_content.append({'type': 'tool_use', 'id': b['id'], 'name': b['name'], 'input': inp or {}})
 

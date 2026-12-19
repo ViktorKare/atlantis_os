@@ -870,6 +870,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._stream_job_sse(p.split('/')[3])
         elif p.startswith('/api/jobs/'):
             self._get_job(p.split('/')[3])
+        elif p == '/api/tools':             self._get_tools()
         elif p.startswith('/api/agent/runs/') and p.endswith('/stream'):
             self._agent_run_stream(p.split('/')[4])
         elif p == '/api/debug/status':      self._get_debug_status()
@@ -2326,6 +2327,31 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                if 'html' in ct else raw.decode('utf-8', errors='replace')
         return text[:50000], None
 
+    def _run_tools(self, surface, agent_id):
+        """(tool defs, client tool names) for a run on `surface` by agent_id."""
+        sys.path.insert(0, str(ROOT_DIR / 'agent'))
+        import tool_registry
+        perms = {}
+        if agent_id:
+            with get_db() as db:
+                row = db.execute('SELECT tools FROM agents WHERE id=?', (agent_id,)).fetchone()
+            try:
+                perms = json.loads(row['tools'] or '{}') if row else {}
+            except ValueError:
+                perms = {}
+        names = tool_registry.tool_names(surface, perms)
+        return [tool_registry.tool_def(n) for n in names], tool_registry.client_tool_names(names)
+
+    def _get_tools(self):
+        qs = urllib.parse.parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
+        try:
+            tools, client = self._run_tools((qs.get('surface') or ['chat'])[0],
+                                            (qs.get('agent_id') or [None])[0])
+        except ValueError as e:
+            self._json({'error': str(e)}, 400)
+            return
+        self._json({'tools': tools, 'client': sorted(client)})
+
     def _agent_run_start(self, body):
         """Start a server-side agentic run for Chat/Editor/Tasks (Ollama-only).
         Spawns a background thread running worker.ollama_agentic() with its
@@ -2333,9 +2359,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         instead of a DB-backed job row."""
         body = body or {}
         messages          = body.get('messages') or []
-        tools             = body.get('tools') or []
         model             = body.get('model') or ''
-        client_tool_names = set(body.get('client_tool_names') or [])
+        # The server decides the tools, from the surface and the agent's
+        # saved permissions; tool lists sent by the browser are ignored.
+        try:
+            tools, client_tool_names = self._run_tools(body.get('surface') or 'chat', body.get('agent_id'))
+        except ValueError as e:
+            self._json({'error': str(e)}, 400)
+            return
         client_num_ctx    = int(body.get('num_ctx') or 0)
         think             = body.get('think')
         extra_options     = body.get('options') or {}

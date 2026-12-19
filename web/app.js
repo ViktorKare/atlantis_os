@@ -1161,8 +1161,6 @@ async function runTask(id) {
   const run = { id: uid(), startedAt: new Date().toISOString(), finishedAt: null, output: '', tokenCount: 0, error: null };
 
   const msgs = [];
-  const toolPerms  = agent?.tools && Object.values(agent.tools).some(Boolean) ? agent.tools : null;
-  const tools      = buildTools(toolPerms);
   const taskSysParts = [settings.agentPrePrompt?.trim(), agent?.systemPrompt?.trim()].filter(Boolean);
   if (taskSysParts.length) msgs.push({ role: 'system', content: taskSysParts.join('\n\n') });
   msgs.push({ role: 'user', content: prompt });
@@ -1176,12 +1174,12 @@ async function runTask(id) {
   try {
     const { content, error } = await runAgentTurn({
       messages: msgs,
-      tools,
+      surface: 'chat',
+      agentId: agent?.id,
       model,
       numCtx: opts.num_ctx,
       extraOptions: { temperature: opts.temperature, top_p: opts.top_p },
       think: agent && typeof agent.think === 'boolean' ? agent.think : undefined,
-      clientToolNames: new Set(['ask_user']),
       signal: taskAbort.signal,
       onChunk(chunk) { run.output += chunk; },
       onClientTool: (name, params) => askUserClientTool(null, name, params),
@@ -1680,36 +1678,6 @@ function updateStreamBubble(bubble, responseDiv, raw) {
 
 // ── Tool system ───────────────────────────────────────────────────────────────
 
-const TOOL_DEFS = {
-  read_file:   { type:'function', function:{ name:'read_file',   description:'Read the contents of a file', parameters:{ type:'object', properties:{ path:{ type:'string', description:'File path relative to code root' }}, required:['path'] }}},
-  write_file:  { type:'function', function:{ name:'write_file',  description:'Write/overwrite a file', parameters:{ type:'object', properties:{ path:{ type:'string' }, content:{ type:'string', description:'Content to write' }}, required:['path','content'] }}},
-  list_dir:    { type:'function', function:{ name:'list_dir',    description:'List directory contents', parameters:{ type:'object', properties:{ path:{ type:'string', description:'Directory path (empty = root)' }}, required:[] }}},
-  web_search:  { type:'function', function:{ name:'web_search',  description:'Search the web with DuckDuckGo', parameters:{ type:'object', properties:{ query:{ type:'string' }}, required:['query'] }}},
-  web_fetch:   { type:'function', function:{ name:'web_fetch',   description:'Fetch and return the text content of a URL', parameters:{ type:'object', properties:{ url:{ type:'string' }}, required:['url'] }}},
-  edit_file:   { type:'function', function:{ name:'edit_file',   description:'Edit a file by writing the NEW version of just the region you are changing. Use a comment line containing "..." (e.g. "// ... existing code ...") for unchanged spans — everything you skip is kept as-is. START and END each region with 1-3 unchanged lines copied from the file; these anchor lines locate the region (close-enough copies are fine). For a pure insertion, include the existing line above AND below the insertion point. Separate multiple changed regions with a "..." marker line. Write only what the region should look like after the edit.', parameters:{ type:'object', properties:{ path:{ type:'string' }, edit:{ type:'string' }, instructions:{ type:'string', description:'One short sentence describing the intent of the change' }}, required:['path','edit'] }}},
-  search_files:{ type:'function', function:{ name:'search_files',description:'Search file contents recursively (regex or literal). Returns file, line, matching text', parameters:{ type:'object', properties:{ pattern:{ type:'string' }, path:{ type:'string' }}, required:['pattern'] }}},
-  http_request:{ type:'function', function:{ name:'http_request',description:'Make an HTTP request (any method/headers/body), works against localhost — use to test APIs', parameters:{ type:'object', properties:{ url:{ type:'string' }, method:{ type:'string' }, headers:{ type:'object' }, body:{ type:'string' }}, required:['url'] }}},
-  run_command: { type:'function', function:{ name:'run_command', description:'Run a bash command; returns exit code, stdout, stderr (timeout max 120s)', parameters:{ type:'object', properties:{ command:{ type:'string' }, cwd:{ type:'string' }, timeout:{ type:'integer' }}, required:['command'] }}},
-  browser_navigate:  { type:'function', function:{ name:'browser_navigate',  description:'Open a URL in headless Chromium; returns title, text, numbered interactive elements', parameters:{ type:'object', properties:{ url:{ type:'string' }}, required:['url'] }}},
-  browser_snapshot:  { type:'function', function:{ name:'browser_snapshot',  description:'Re-read the current browser page (title, text, numbered elements)', parameters:{ type:'object', properties:{}, required:[] }}},
-  browser_click:     { type:'function', function:{ name:'browser_click',     description:'Click an element by ref number from the latest snapshot', parameters:{ type:'object', properties:{ ref:{ type:'integer' }}, required:['ref'] }}},
-  browser_type:      { type:'function', function:{ name:'browser_type',      description:'Type into an input by ref number; submit=true presses Enter', parameters:{ type:'object', properties:{ ref:{ type:'integer' }, text:{ type:'string' }, submit:{ type:'boolean' }}, required:['ref','text'] }}},
-  browser_console:   { type:'function', function:{ name:'browser_console',   description:'Recent browser console messages and page errors', parameters:{ type:'object', properties:{}, required:[] }}},
-  browser_screenshot:{ type:'function', function:{ name:'browser_screenshot',description:'Save a PNG screenshot of the current page', parameters:{ type:'object', properties:{ path:{ type:'string' }, full_page:{ type:'boolean' }}, required:[] }}},
-  ask_user: { type:'function', function:{ name:'ask_user', description:'Ask the user a clarifying question with clickable options and/or free text. Blocks until they answer.', parameters:{ type:'object', properties:{ question:{ type:'string' }, options:{ type:'array', items:{ type:'string' } }, allow_multiple:{ type:'boolean' }, allow_free_text:{ type:'boolean' } }, required:['question'] }}},
-};
-
-function buildTools(toolPerms) {
-  if (!toolPerms) return [];
-  const out = [TOOL_DEFS.ask_user];
-  if (toolPerms.files) out.push(TOOL_DEFS.read_file, TOOL_DEFS.write_file, TOOL_DEFS.edit_file, TOOL_DEFS.list_dir, TOOL_DEFS.search_files);
-  if (toolPerms.web)   out.push(TOOL_DEFS.web_search, TOOL_DEFS.web_fetch, TOOL_DEFS.http_request);
-  if (toolPerms.shell) out.push(TOOL_DEFS.run_command);
-  if (toolPerms.browser) out.push(TOOL_DEFS.browser_navigate, TOOL_DEFS.browser_snapshot, TOOL_DEFS.browser_click,
-                                  TOOL_DEFS.browser_type, TOOL_DEFS.browser_console, TOOL_DEFS.browser_screenshot);
-  return out;
-}
-
 async function askUserClientTool(targetWindow, name, params) {
   if (name !== 'ask_user') return `Error: unknown tool: ${name}`;
   if (!targetWindow) {
@@ -1796,8 +1764,6 @@ async function send() {
   const agent   = state.selectedAgentId ? agents.find(a => a.id === state.selectedAgentId) : null;
   const options = agent ? { temperature: agent.temperature, top_p: agent.topP, num_ctx: agent.contextLen } : {};
 
-  const toolPerms = agent?.tools && Object.values(agent.tools).some(Boolean) ? agent.tools : null;
-  const tools     = buildTools(toolPerms);
 
   const apiMessages = [];
   let workspaceRoot = '';
@@ -1863,12 +1829,12 @@ async function send() {
   try {
     const { content, error } = await runAgentTurn({
       messages: apiMessages,
-      tools,
+      surface: 'chat',
+      agentId: agent?.id,
       model: sendModel,
       numCtx: options.num_ctx,
       extraOptions: { temperature: options.temperature, top_p: options.top_p },
       think: agent && typeof agent.think === 'boolean' ? agent.think : undefined,
-      clientToolNames: new Set(['ask_user']),
       signal: abortController.signal,
       onChunk(chunk) {
         if (thinkingTimer) { clearInterval(thinkingTimer); thinkingTimer = null; }
@@ -4970,21 +4936,17 @@ async function sendHomeBrainMessage(text) {
   brainAbort = new AbortController();
   let full = '';
 
-  // Brain changes files only through its confirm cards (```action blocks),
-  // so it gets no tool that writes directly.
-  const brainToolPerms = { files: true, web: true };
-  const brainTools     = buildTools(brainToolPerms)
-    .filter(t => !['write_file', 'edit_file'].includes(t.function.name));
+  // Brain's tools come from the server ('brain' surface): reading and web,
+  // no direct writes, since Brain changes files only through its confirm cards.
 
   let toolWrap = null;
   let toolIdx  = 0;
   try {
     const { content, error } = await runAgentTurn({
       messages: apiMessages,
-      tools: brainTools,
+      surface: 'brain',
       model,
       numCtx: 8192,
-      clientToolNames: new Set(['ask_user']),
       signal: brainAbort.signal,
       onChunk(chunk) {
         full += chunk;
