@@ -1,4 +1,4 @@
-import { mergeLazyEdit, stripFence, applyOutputProblem, suspiciousRewrite } from './edit-merge.js';
+import { mergeLazyEdit, suspiciousRewrite } from './edit-merge.js';
 
 function buildCodeToolManifest(toolPerms) {
   if (!toolPerms) return '';
@@ -395,39 +395,14 @@ export function createChatPane(bodyEl, { aiProvider, fileProvider, getFocusedEdi
     }
   }
 
-  const APPLY_SYSTEM_PROMPT = 'You are a code-merge engine. Apply the EDIT to the FILE CONTENT. The EDIT shows the new version of one or more regions of the file; lines containing "..." (e.g. "// ... existing code ...") mark unchanged spans that must be kept exactly as they are in the file. Output the COMPLETE merged file content and nothing else — no explanations, no markdown code fences.';
-
-  // LLM fallback when the deterministic merge refuses (mirrors _apply_model_merge in
-  // agent/worker.py). applyModel setting: router tier name or explicit Ollama model id;
-  // empty → the panel's current chat model. Returns { content } or { reason }.
+  // LLM fallback when the deterministic merge refuses. Runs on the server
+  // (_apply_model_merge in agent/worker.py) so it works with any engine.
+  // applyModel setting: router tier or model id; empty → the panel's current
+  // chat model. Returns { content } or { reason }.
   async function applyModelMerge(fileContent, edit, instructions) {
     try {
-      const s = await api('GET', '/api/settings').catch(() => ({}));
-      const val = String(s?.applyModel || '').trim();
-      let model = val;
-      let router = {};
-      try { router = JSON.parse(s?.model_router || '{}'); } catch (_) {}
-      const tier = router.tiers?.[val];
-      if (tier) {
-        if ((tier.provider || 'ollama') !== 'ollama') {
-          return { reason: 'skipped (apply model tier is not an Ollama model — the editor panel can only call Ollama directly)' };
-        }
-        model = tier.model || '';
-      }
-      if (!model) model = modelSelect.value;
-      if (!model) return { reason: 'skipped (no apply model available)' };
-      const messages = [
-        { role: 'system', content: APPLY_SYSTEM_PROMPT },
-        { role: 'user', content: `FILE CONTENT:\n\`\`\`\n${fileContent}\n\`\`\`\n\nEDIT:\n\`\`\`\n${edit}\n\`\`\`` + (instructions ? `\n\nINTENT: ${instructions}` : '') },
-      ];
-      let out = '';
-      for await (const chunk of aiProvider.chat({ messages, model })) {
-        if (typeof chunk === 'string') out += chunk;
-      }
-      const merged = stripFence(out);
-      const problem = applyOutputProblem(fileContent, merged);
-      if (problem) return { reason: `failed (${problem})` };
-      return { content: merged };
+      return await api('POST', '/api/code/apply-merge',
+        { content: fileContent, edit, instructions, model: modelSelect.value });
     } catch (e) {
       return { reason: `failed (${e.message})` };
     }

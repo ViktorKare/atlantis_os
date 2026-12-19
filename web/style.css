@@ -4466,3 +4466,7 @@ button:not(:disabled):active {
      mobile-specific override is needed here. */
   #pipe-canvas-wrap { overflow: auto; }
 }
+
+/* Settings > Engines rows: name, URL, key, remove */
+.engine-row { display: grid; grid-template-columns: 1fr 2fr 1.5fr auto; gap: 6px; align-items: center; }
+.settings-field.engine-row input:not([type="checkbox"]) { width: auto; min-width: 0; }

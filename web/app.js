@@ -305,6 +305,38 @@ function applyTheme(theme) {
 }
 
 // ── Settings ──────────────────────────────────────────────────────────────────
+
+// Engines (Settings > Engines): OpenAI-compatible servers next to Ollama.
+function renderEngineRows(list) {
+  const box = document.getElementById('engines-list');
+  if (!box) return;
+  box.innerHTML = '';
+  list.forEach(addEngineRow);
+}
+function addEngineRow(e = {}) {
+  const row = document.createElement('div');
+  row.className = 'settings-field engine-row';
+  row.innerHTML = `
+    <input type="text" class="engine-name" placeholder="Name (e.g. Basalt)" value="${escHtml(e.name || '')}">
+    <input type="text" class="engine-url" placeholder="http://host:8080/v1" value="${escHtml(e.base_url || '')}">
+    <input type="password" class="engine-key" placeholder="API key (optional)" autocomplete="off" value="${escHtml(e.api_key || '')}">
+    <button type="button" class="btn-sm engine-remove" title="Remove">✕</button>`;
+  row.querySelector('.engine-remove').addEventListener('click', () => row.remove());
+  document.getElementById('engines-list').appendChild(row);
+}
+function readEngineRows() {
+  return [...document.querySelectorAll('#engines-list .engine-row')].map(r => {
+    const name = r.querySelector('.engine-name').value.trim();
+    return {
+      id: name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'engine',
+      name,
+      base_url: r.querySelector('.engine-url').value.trim(),
+      api_key: r.querySelector('.engine-key').value.trim(),
+    };
+  }).filter(e => e.name && e.base_url);
+}
+document.getElementById('engine-add-btn')?.addEventListener('click', () => addEngineRow());
+
 async function loadSettings() {
   try {
     const data = await api('GET', '/api/settings');
@@ -328,6 +360,7 @@ function initSettingsForm() {
   if (antKey) antKey.value = settings.anthropicApiKey || '';
   const oaiKey = document.getElementById('setting-openai-key');
   if (oaiKey) oaiKey.value = settings.openaiApiKey || '';
+  renderEngineRows(settings.engines || []);
   const pmSel = document.getElementById('setting-pipeline-model');
   if (pmSel) {
     pmSel.innerHTML = models.map(m =>
@@ -430,6 +463,7 @@ document.getElementById('save-settings-btn').addEventListener('click', () => {
   settings.chatPrePrompt         = document.getElementById('setting-chat-preprompt')?.value  ?? '';
   settings.anthropicApiKey       = document.getElementById('setting-anthropic-key')?.value  ?? '';
   settings.openaiApiKey          = document.getElementById('setting-openai-key')?.value     ?? '';
+  settings.engines               = readEngineRows();
   settings.codeServerUrl         = document.getElementById('setting-code-server-url')?.value.trim() || CODE_SERVER_DEFAULT;
   settings.defaultAgentId        = document.getElementById('setting-default-agent')?.value || '';
   settings.defaultAgentIdFallback = document.getElementById('setting-default-agent-fallback')?.value || '';
@@ -1411,6 +1445,11 @@ async function fetchModels() {
     const res  = await fetch(`${await resolveOllama()}/api/tags`);
     const data = await res.json();
     const fetched = (data.models || []).map(m => m.name);
+    // Models on other engines (Settings > Engines), as "engine::model".
+    try {
+      const eng = await api('GET', '/api/engines/models');
+      fetched.push(...(eng.models || []).map(m => m.id));
+    } catch (_) {}
     const changed = modelsUnreachable ||
       fetched.length !== models.length || fetched.some((n, i) => n !== models[i]);
     models = fetched;

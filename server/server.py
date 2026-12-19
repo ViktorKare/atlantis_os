@@ -871,6 +871,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         elif p.startswith('/api/jobs/'):
             self._get_job(p.split('/')[3])
         elif p == '/api/tools':             self._get_tools()
+        elif p == '/api/engines/models':    self._engines_models()
         elif p.startswith('/api/agent/runs/') and p.endswith('/stream'):
             self._agent_run_stream(p.split('/')[4])
         elif p == '/api/debug/status':      self._get_debug_status()
@@ -928,6 +929,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         elif p.startswith('/api/agent/runs/') and p.endswith('/cancel'):
             self._agent_run_cancel(p.split('/')[4])
         elif p == '/api/code/ghost-text':    self._code_ghost_text(body)
+        elif p == '/api/code/apply-merge':   self._code_apply_merge(body)
         elif p == '/api/debug/restart':     self._restart_worker()
         elif p == '/api/system/update':     self._post_system_update(body)
         elif p == '/api/system/restart':    self._post_system_restart()
@@ -2342,6 +2344,30 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         names = tool_registry.tool_names(surface, perms)
         return [tool_registry.tool_def(n) for n in names], tool_registry.client_tool_names(names)
 
+    def _code_apply_merge(self, body):
+        """The editor's model fallback when its own merge refuses an edit. Runs on
+        the server so it can use any engine, not only an Ollama the browser reaches."""
+        body = body or {}
+        sys.path.insert(0, str(ROOT_DIR / 'agent'))
+        import worker as agent_tools
+        merged, reason = agent_tools._apply_model_merge(
+            body.get('content') or '', body.get('edit') or '', body.get('instructions') or '',
+            default_model=body.get('model') or None)
+        self._json({'content': merged} if merged is not None else {'reason': reason})
+
+    def _engines_models(self):
+        """Models on the OpenAI-compatible engines (Settings > Engines), as
+        "<engine>::<model>" ids the model pickers can offer next to Ollama's."""
+        sys.path.insert(0, str(ROOT_DIR / 'agent'))
+        import engines
+        with get_db() as db:
+            row = db.execute("SELECT value FROM settings WHERE key='engines'").fetchone()
+        try:
+            cfg = {'engines': json.loads(row['value']) if row else []}
+        except ValueError:
+            cfg = {'engines': []}
+        self._json(engines.all_models(cfg))
+
     def _get_tools(self):
         qs = urllib.parse.parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
         try:
@@ -2415,17 +2441,25 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 for r in rows:
                     try: cfg[r['key']] = json.loads(r['value'])
                     except Exception: pass
-                ollama_ep = agent_tools.resolve_ollama_endpoint(cfg)
                 num_ctx = max(agent_tools.detect_num_ctx(cfg), client_num_ctx)
-                output, err = agent_tools.ollama_agentic(
-                    ollama_ep, model, messages, tools, 0, run_id,
-                    num_ctx=num_ctx, think=think, extra_options=extra_options,
-                    emit=run['queue'].put, is_cancelled=lambda: run['cancelled'],
-                    client_tool_names=client_tool_names, request_client_tool=request_client_tool,
-                    unload_after=False, nudge=False)
+                hooks = dict(emit=run['queue'].put, is_cancelled=lambda: run['cancelled'],
+                             client_tool_names=client_tool_names,
+                             request_client_tool=request_client_tool,
+                             think=think, extra_options=extra_options, nudge=False)
+                engine_id, engine_model = agent_tools.engines.split_model(model)
+                if engine_id:
+                    engine = agent_tools.engines.find_engine(cfg, engine_id)
+                    if engine is None:
+                        raise RuntimeError(f'No engine "{engine_id}" in Settings > Engines')
+                    output, err = agent_tools.openai_agentic(
+                        engine, engine_model, messages, tools, 0, run_id, num_ctx=num_ctx, **hooks)
+                else:
+                    output, err = agent_tools.ollama_agentic(
+                        agent_tools.resolve_ollama_endpoint(cfg), model, messages, tools, 0, run_id,
+                        num_ctx=num_ctx, unload_after=False, **hooks)
             except Exception as e:
                 output, err = None, str(e)
-            if err == agent_tools.STEP_LIMIT_ERROR and output:
+            if output and err and err.startswith('Stopped after'):   # worker.STEP_LIMIT_ERROR
                 # Keep what the model did produce, and say why it stopped.
                 output, err = f'{output}\n\n_{err}_', None
             if err:
@@ -2522,12 +2556,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 f'{prefix}<CURSOR>{suffix}'
             )
             messages = [{'role': 'user', 'content': prompt}]
-            if provider == 'ollama':
-                output, err = agent_tools.ollama_once(endpoint_or_key, model, messages)
-            elif provider == 'anthropic':
-                output, err = agent_tools.anthropic_once(endpoint_or_key, model, messages)
-            else:
-                output, err = None, f'Unsupported provider for ghost-text: {provider}'
+            output, err = agent_tools.llm_once(provider, model, endpoint_or_key, messages)
             if err:
                 return self._json({'completion': '', 'error': err})
             completion = (output or '').strip()

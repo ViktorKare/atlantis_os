@@ -15,6 +15,7 @@ sys.path.insert(0, str(BASE_DIR.parent))
 from logging_setup import setup_logging, install_crash_handler
 from edit_merge import merge_lazy_edit, MergeError, MergeRefusal
 import tool_registry
+import engines
 logger = setup_logging('worker')
 install_crash_handler('worker', logger)
 
@@ -531,14 +532,14 @@ def _load_cfg():
             pass
     return cfg
 
-def _apply_model_merge(text, edit, instructions):
+def _apply_model_merge(text, edit, instructions, default_model=None):
     """LLM fallback when the deterministic merge refuses: a small model applies the
     edit and returns the whole merged file. Returns (merged, None) or (None, reason).
     applyModel setting: a router tier name or an explicit model id (ids starting with
     'claude' go to Anthropic, everything else to Ollama). Default tier: fast."""
     cfg = _load_cfg()
     router = load_router(cfg)
-    val = str(cfg.get('applyModel') or 'fast').strip()
+    val = str(cfg.get('applyModel') or default_model or 'fast').strip()
     tiers = router.get('tiers', {})
     if val in tiers:
         provider = tiers[val].get('provider', 'ollama')
@@ -551,10 +552,16 @@ def _apply_model_merge(text, edit, instructions):
         user += f'\n\nINTENT: {instructions}'
     messages = [{'role': 'system', 'content': APPLY_SYSTEM_PROMPT},
                 {'role': 'user', 'content': user}]
+    engine_id, engine_model = engines.split_model(model)
     if provider == 'openai':
         return None, 'skipped (the OpenAI provider is not supported yet)'
-    if provider == 'anthropic':
-        key = cfg.get('anthropic_api_key', '')
+    if engine_id:
+        engine = engines.find_engine(cfg, engine_id)
+        if engine is None:
+            return None, f'skipped (no engine "{engine_id}" in Settings > Engines)'
+        out, err = engines.chat_once(engine, engine_model, messages)
+    elif provider == 'anthropic':
+        key = anthropic_key(cfg)
         if not key:
             return None, 'skipped (apply model tier needs an Anthropic API key)'
         out, err = anthropic_once(key, model or 'claude-haiku-4-5-20251001', messages, max_tokens=16384)
@@ -785,8 +792,38 @@ def estimate_tier(messages):
         return 'fast'
     return 'smart'
 
+def anthropic_key(cfg):
+    # The Settings page saves anthropicApiKey; older setups used anthropic_api_key.
+    return (cfg.get('anthropicApiKey') or cfg.get('anthropic_api_key') or '').strip()
+
 OPENAI_UNSUPPORTED = ('The OpenAI provider is not supported yet. '
                       'Pick an Ollama or Anthropic model tier for this agent.')
+
+def llm_once(provider, model, cred, msgs, num_ctx=0, json_mode=False, max_tokens=1024):
+    """One non-tool call on whatever resolve_llm picked. Returns (text, error)."""
+    if provider == 'openai':
+        return None, OPENAI_UNSUPPORTED
+    if provider == 'missing_engine':
+        return None, f'No engine "{cred}" in Settings > Engines (model {model})'
+    if provider == 'engine':
+        return engines.chat_once(cred, model, msgs, json_mode=json_mode)
+    if provider == 'anthropic':
+        return anthropic_once(cred, model, msgs, max_tokens=max_tokens)
+    return ollama_once(cred, model, msgs, num_ctx=num_ctx, json_mode=json_mode)
+
+def llm_agentic(provider, model, cred, msgs, use_tools, step_idx, job_id, work_root=None, num_ctx=0):
+    """The agent loop on whatever resolve_llm picked. Returns (text, error)."""
+    if provider == 'openai':
+        return None, OPENAI_UNSUPPORTED
+    if provider == 'missing_engine':
+        return None, f'No engine "{cred}" in Settings > Engines (model {model})'
+    if provider == 'engine':
+        return openai_agentic(cred, model, msgs, use_tools, step_idx, job_id,
+                              work_root=work_root, num_ctx=num_ctx)
+    if provider == 'anthropic':
+        return anthropic_agentic(cred, model, msgs, use_tools, step_idx, job_id, work_root=work_root)
+    return ollama_agentic(cred, model, msgs, use_tools, step_idx, job_id,
+                          num_ctx=num_ctx, work_root=work_root)
 
 def resolve_llm(tier, messages, router, cfg, default_model):
     """Returns (provider, model, endpoint_or_apikey)."""
@@ -795,11 +832,17 @@ def resolve_llm(tier, messages, router, cfg, default_model):
     tier_cfg = router.get('tiers', {}).get(tier, {})
     provider = tier_cfg.get('provider', 'ollama')
     model    = tier_cfg.get('model', '') or default_model
+    engine_id, engine_model = engines.split_model(model)
+    if engine_id:
+        engine = engines.find_engine(cfg, engine_id)
+        if engine is None:
+            return 'missing_engine', model, engine_id
+        return 'engine', engine_model, engine
     if provider == 'ollama':
         endpoint = tier_cfg.get('endpoint') or resolve_ollama_endpoint(cfg)
         return 'ollama', model or default_model, endpoint
     elif provider == 'anthropic':
-        return 'anthropic', model, cfg.get('anthropic_api_key', '')
+        return 'anthropic', model, anthropic_key(cfg)
     elif provider == 'openai':
         return 'openai', model, cfg.get('openai_api_key', '')
     return 'ollama', default_model, resolve_ollama_endpoint(cfg)
@@ -946,12 +989,9 @@ def ask_orchestrator(pipeline, roster_agents, turns, workspace_diff, router, cfg
     last_err = None
     for _ in range(3):
         provider, model, cred = resolve_llm(pm_tier, msgs, router, cfg, pm_model)
-        if provider == 'openai':
-            return None, OPENAI_UNSUPPORTED
-        if provider == 'anthropic':
-            raw, err = anthropic_once(cred, model, msgs)
-        else:
-            raw, err = ollama_once(cred, model, msgs, num_ctx=base_ctx)
+        if provider in ('openai', 'missing_engine'):
+            return llm_once(provider, model, cred, msgs)
+        raw, err = llm_once(provider, model, cred, msgs, num_ctx=base_ctx, json_mode=True)
         if not raw:
             last_err = err or 'empty response'
             msgs = msgs + [{'role': 'user', 'content':
@@ -1287,6 +1327,92 @@ def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_
     # leave content empty — the tail of the reasoning beats returning nothing.
     return final or ''.join(all_thinking), (None if finished else STEP_LIMIT_ERROR)
 
+def openai_agentic(engine, model, messages, use_tools, step_idx, job_id, work_root=None,
+                   emit=None, is_cancelled=None, client_tool_names=None, request_client_tool=None,
+                   think=None, extra_options=None, nudge=True, num_ctx=0):
+    """Agentic loop for an OpenAI-compatible engine (Basalt, llama.cpp, vLLM...).
+    Same hooks and return value as ollama_agentic; tool calls and results are
+    matched by tool_call_id, which these servers require."""
+    _emit = emit or (lambda e: log_event(job_id, e))
+    _is_cancelled = is_cancelled or (lambda: job_cancel_requested(job_id))
+    client_tool_names = client_tool_names or set()
+    msgs = list(messages)
+    tools = use_tools or []
+    allowed = {t['function']['name'] for t in tools}
+    all_output, all_thinking = [], []
+    nudged = not nudge
+    finished = False
+    cap = tool_result_cap(num_ctx)
+    last_cancel_check = time.monotonic()
+
+    for _ in range(MAX_AGENT_STEPS):
+        content_parts, tool_calls, pending = [], [], []
+        body = engines.chat_body(model, msgs, tools=tools, think=think, options=extra_options)
+        try:
+            for kind, value in engines.stream_chat(engine, body):
+                now = time.monotonic()
+                if now - last_cancel_check >= 1:
+                    last_cancel_check = now
+                    if _is_cancelled():
+                        flush_chunks(job_id, pending, emit=emit)
+                        return None, 'cancelled'
+                if kind == 'content':
+                    content_parts.append(value)
+                    pending.append({'type': 'step_chunk', 'stepIndex': step_idx, 'chunk': value})
+                elif kind == 'thinking':
+                    all_thinking.append(value)
+                    pending.append({'type': 'step_thinking', 'stepIndex': step_idx, 'chunk': value})
+                elif kind == 'tool_calls':
+                    tool_calls = value
+                if len(pending) >= 20:
+                    flush_chunks(job_id, pending, emit=emit)
+        except urllib.error.HTTPError as e:
+            flush_chunks(job_id, pending, emit=emit)
+            return None, engines.http_error_text(engine, e)
+        except Exception as e:
+            flush_chunks(job_id, pending, emit=emit)
+            return None, f"{engine['name']}: {e}"
+        flush_chunks(job_id, pending, emit=emit)
+
+        content = ''.join(content_parts)
+        if content:
+            all_output.append(content)
+        if not tool_calls:
+            if tools and content and not nudged:
+                nudged = True
+                msgs.append({'role': 'assistant', 'content': content})
+                msgs.append({'role': 'user', 'content':
+                    'Please now execute the plan using the available tools. '
+                    'Call the tools directly — do not describe what you will do.'})
+                continue
+            finished = True
+            break
+
+        msgs.append({'role': 'assistant', 'content': content, 'tool_calls': tool_calls})
+        parsed = []
+        for tc in tool_calls:
+            name = tc['function']['name']
+            args, bad = parse_tool_args(tc['function']['arguments'])
+            if bad is None:
+                args, bad = tool_registry.validate_args(name, args)
+            parsed.append((tc, name, args, bad))
+        _emit({'type': 'tool_calls_started', 'stepIndex': step_idx, 'calls': [
+            {'tool': name, 'args': args if args is not None else tc['function']['arguments']}
+            for tc, name, args, bad in parsed]})
+        for tc, name, args, bad in parsed:
+            if bad is not None:
+                result = bad
+            elif name in client_tool_names:
+                result = request_client_tool(name, args)
+            else:
+                result = exec_tool(name, args, allowed=allowed, work_root=work_root)
+            _emit({'type': 'tool_call', 'stepIndex': step_idx, 'tool': name, 'result': result})
+            msgs.append({'role': 'tool', 'tool_call_id': tc['id'], 'tool_name': name,
+                         'content': tool_result_text(result, cap)})
+
+    final = '\n\n'.join(filter(None, all_output))
+    return final or ''.join(all_thinking), (None if finished else STEP_LIMIT_ERROR)
+
 def ollama_unload(ollama_ep, model):
     """Tell Ollama to evict the model from VRAM immediately."""
     try:
@@ -1299,13 +1425,15 @@ def ollama_unload(ollama_ep, model):
     except Exception:
         pass
 
-def ollama_once(ollama_ep, model, messages, num_ctx=0):
+def ollama_once(ollama_ep, model, messages, num_ctx=0, json_mode=False):
     """Single-turn Ollama call (no tools), streamed so the timeout is per-chunk
     rather than a cap on total generation time — a thinking model can reason
     past 300s as long as tokens keep flowing. Returns (output, error)."""
     content, thinking = [], []
     try:
         body = {'model': model, 'messages': messages, 'stream': True, 'keep_alive': 0}
+        if json_mode:
+            body['format'] = 'json'
         if num_ctx:
             body['options'] = {'num_ctx': num_ctx}
         req = urllib.request.Request(
@@ -1347,7 +1475,7 @@ def anthropic_agentic(api_key, model, messages, use_tools, step_idx, job_id, wor
     """Agentic loop using Anthropic /v1/messages streaming. `use_tools` is the
     list of ollama-format tool defs this agent may use. Returns (output, error)."""
     if not api_key:
-        return None, 'anthropic_api_key not set in settings'
+        return None, 'No Anthropic API key in Settings > API Keys'
 
     # Split system from conversation
     system_text = None
@@ -1460,7 +1588,7 @@ def anthropic_once(api_key, model, messages, max_tokens=1024):
     """Non-streaming Anthropic call for PM review (and apply-model merges, which pass a
     larger max_tokens since they emit whole files). Returns (output, error)."""
     if not api_key:
-        return None, 'anthropic_api_key not set'
+        return None, 'No Anthropic API key in Settings > API Keys'
     system_text = None
     ant_msgs = []
     for m in messages:
@@ -1647,22 +1775,15 @@ def execute_job(job):
 
         def run_llm(tier, msgs, use_tools, step_idx, agent_ctx=0):
             provider, model, cred = resolve_llm(tier, msgs, router, cfg, pm_model)
-            if provider == 'openai':
-                return None, OPENAI_UNSUPPORTED
-            if provider == 'anthropic':
-                return anthropic_agentic(cred, model, msgs, use_tools, step_idx, job_id, work_root=work_root)
             # Hardware floor, but an agent configured higher gets what it asked for
-            return ollama_agentic(cred, model, msgs, use_tools, step_idx, job_id,
-                                  num_ctx=max(base_ctx, agent_ctx or 0), work_root=work_root)
+            return llm_agentic(provider, model, cred, msgs, use_tools, step_idx, job_id,
+                               work_root=work_root, num_ctx=max(base_ctx, agent_ctx or 0))
 
         def run_pm(msgs):
             provider, model, cred = resolve_llm(pm_tier, msgs, router, cfg, pm_model)
-            if provider == 'openai':
-                return None, OPENAI_UNSUPPORTED
-            if provider == 'anthropic':
-                return anthropic_once(cred, model, msgs)
             pm_ctx = (pm_agent or {}).get('context_len') or 0
-            return ollama_once(cred, model, msgs, num_ctx=max(base_ctx, pm_ctx))
+            # The PM always answers in JSON (triage and verdicts).
+            return llm_once(provider, model, cred, msgs, num_ctx=max(base_ctx, pm_ctx), json_mode=True)
 
         # Feedback triage: ask the PM model which steps the feedback actually
         # targets, so a revision re-runs only from the first affected step.
@@ -2206,12 +2327,8 @@ def execute_dynamic_job(job, pipeline, all_agents, cfg, router, base_ctx, pm_mod
 
         def run_llm(tier, msgs, use_tools, turn_idx, agent_ctx=0):
             provider, model, cred = resolve_llm(tier, msgs, router, cfg, pm_model)
-            if provider == 'openai':
-                return None, OPENAI_UNSUPPORTED
-            if provider == 'anthropic':
-                return anthropic_agentic(cred, model, msgs, use_tools, turn_idx, job_id, work_root=work_root)
-            return ollama_agentic(cred, model, msgs, use_tools, turn_idx, job_id,
-                                  num_ctx=max(base_ctx, agent_ctx or 0), work_root=work_root)
+            return llm_agentic(provider, model, cred, msgs, use_tools, turn_idx, job_id,
+                               work_root=work_root, num_ctx=max(base_ctx, agent_ctx or 0))
 
         def set_run_status(status, error=None):
             with db_session() as db:

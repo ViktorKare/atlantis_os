@@ -628,6 +628,13 @@
           </div>
 
           <div class="settings-group">
+            <h3>Engines</h3>
+            <p class="settings-hint">OpenAI-compatible servers besides Ollama: Basalt, llama.cpp, vLLM, LM Studio. Their models show up in every model picker as <code>engine::model</code>. The base URL usually ends in <code>/v1</code>. For the key you can write <code>file:/path/to/keyfile</code> to have the server read it from a private file instead of storing it here.</p>
+            <div id="engines-list"></div>
+            <button type="button" id="engine-add-btn" class="btn-sm">Add engine</button>
+          </div>
+
+          <div class="settings-group">
             <h3>Display</h3>
             <div class="settings-field toggle-field">
               <label for="setting-token-stats">Show token stats</label>

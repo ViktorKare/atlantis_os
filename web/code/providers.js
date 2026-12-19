@@ -124,7 +124,10 @@ export class RealAIProvider {
     try {
       const res = await fetch(`${await resolveOllama()}/api/tags`);
       const data = await res.json();
-      return (data.models || []).map(m => m.name);
+      const names = (data.models || []).map(m => m.name);
+      // Models on other engines (Settings > Engines), as "engine::model".
+      try { names.push(...((await api('GET', '/api/engines/models')).models || []).map(m => m.id)); } catch (_) {}
+      return names;
     } catch (_) {
       return [];
     }
