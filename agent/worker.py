@@ -276,15 +276,90 @@ def search_files_core(root, pattern, max_results=100):
             continue
     return matches
 
+# ── Keep agent tools away from Atlantis's own API and the local Ollama ────────
+# An agent that reads a booby-trapped page must not be able to talk to the
+# Atlantis API (which can run shell commands) or the local Ollama (which can
+# pull and delete models). http_request also tags every request with
+# AGENT_HEADER, which the server refuses outright, so a hostname or redirect
+# the address check misses is still stopped.
+
+AGENT_HEADER = 'X-Atlantis-Agent'
+OLLAMA_PORT = 11434
+
+def _atlantis_port():
+    try:
+        cfg = json.loads((BASE_DIR.parent / 'atlantis.config.json').read_text())
+        return int(cfg.get('port') or 5000)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 5000
+
+_LOCAL_ADDRS = None
+
+def _local_addrs():
+    """Every address this machine answers on: loopback, LAN, Docker, Tailscale."""
+    global _LOCAL_ADDRS
+    if _LOCAL_ADDRS is not None:
+        return _LOCAL_ADDRS
+    import socket, ipaddress
+    addrs = set()
+    try:
+        addrs.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        pass
+    for cmd in (['ip', '-o', 'addr', 'show'], ['ifconfig']):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        addrs.update(m.split('/')[0].split('%')[0]
+                     for m in re.findall(r'\binet6?\s+(?:addr:)?([0-9a-fA-F:.%/]+)', out))
+        if addrs:
+            break
+    local = set()
+    for a in addrs:
+        try:
+            local.add(ipaddress.ip_address(a))
+        except ValueError:
+            pass
+    _LOCAL_ADDRS = local
+    return local
+
+def local_service_block(url):
+    """Error text when url points at Atlantis or Ollama on this machine, else None."""
+    import socket, ipaddress
+    p = urllib.parse.urlparse(url)
+    try:
+        port = p.port or (443 if p.scheme == 'https' else 80)
+    except ValueError:
+        return 'Invalid port in URL'
+    if port not in (_atlantis_port(), OLLAMA_PORT):
+        return None
+    try:
+        infos = socket.getaddrinfo(p.hostname or '', port, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return None   # unresolvable: the request fails on its own
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split('%')[0])
+        if ip.is_loopback or ip.is_unspecified or ip in _local_addrs():
+            return ('Agent tools may not call the Atlantis API or the local Ollama '
+                    f'(port {port} on this machine)')
+    return None
+
 def http_request_core(url, method='GET', headers=None, body=None):
     # Unlike web_fetch, private/localhost URLs are allowed here on purpose:
     # the point of this tool is testing services the agents themselves run.
+    # Atlantis itself and the local Ollama are the exception.
     p = urllib.parse.urlparse(url)
     if p.scheme not in ('http', 'https'):
         return {'error': 'Only http/https URLs are allowed'}
+    blocked = local_service_block(url)
+    if blocked:
+        return {'error': blocked}
     hdrs = {'User-Agent': 'Mozilla/5.0'}
     if isinstance(headers, dict):
-        hdrs.update({str(k): str(v) for k, v in headers.items()})
+        hdrs.update({str(k): str(v) for k, v in headers.items()
+                     if str(k).lower() != AGENT_HEADER.lower()})
+    hdrs[AGENT_HEADER] = '1'
     data = None
     if body is not None:
         data = (json.dumps(body) if isinstance(body, (dict, list)) else str(body)).encode()
@@ -330,6 +405,10 @@ def _browser_page():
         _BROWSER['pw'] = sync_playwright().start()
         _BROWSER['browser'] = _BROWSER['pw'].chromium.launch(headless=True)
     page = _BROWSER['browser'].new_page(viewport={'width': 1280, 'height': 900})
+    # Pages the agent opens can't reach Atlantis or the local Ollama either,
+    # not by navigation and not by scripts on the page.
+    page.route('**/*', lambda route: route.abort('blockedbyclient')
+               if local_service_block(route.request.url) else route.continue_())
     _BROWSER['console'] = []
     page.on('console', lambda m: _BROWSER['console'].append(f'[{m.type}] {m.text}'[:500]))
     page.on('pageerror', lambda e: _BROWSER['console'].append(f'[pageerror] {e}'[:500]))
@@ -529,6 +608,9 @@ def exec_tool(name, args, allowed=None, work_root=None):
                 return {'error': 'command is required'}
             return run_command_core(args['command'], args.get('cwd'), args.get('timeout'), work_root)
         elif name == 'browser_navigate':
+            blocked = local_service_block(args.get('url', ''))
+            if blocked:
+                return {'error': blocked}
             page = _browser_page()
             page.goto(args.get('url', ''), timeout=20000, wait_until='load')
             return browser_snapshot()

@@ -921,7 +921,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         elif p == '/api/fs/mkdir':          self._fs_mkdir(body)
         elif p == '/api/fs/rename':         self._fs_rename(body)
         elif p == '/api/code-layouts':      self._post_code_layout(body)
-        elif p == '/api/tools/exec':        self._tools_exec(body)
         elif p == '/api/agent/runs':         self._agent_run_start(body)
         elif p.startswith('/api/agent/runs/') and p.endswith('/tool_result'):
             self._agent_tool_result(p.split('/')[4], body)
@@ -991,9 +990,36 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_error(404)
 
     def do_OPTIONS(self):
-        self.send_response(200)
-        self._cors()
+        # No CORS: other websites get no preflight approval.
+        self.send_response(204)
         self.end_headers()
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if self.path.startswith('/api/'):
+            why = self._refuse_reason()
+            if why:
+                self.send_error(403, why)
+                return False
+        return True
+
+    def _refuse_reason(self):
+        """Why an /api/ request must be refused, or None. Atlantis has no login,
+        so this keeps other websites (through the user's browser) and agent
+        tools from driving the API. Scripts and curl without an Origin pass."""
+        if self.headers.get('X-Atlantis-Agent'):
+            return 'Agent tools may not call the Atlantis API'
+        if (self.headers.get('Sec-Fetch-Site') or '').lower() == 'cross-site':
+            return 'Cross-site request refused'
+        origin = self.headers.get('Origin')
+        if origin:
+            o = urllib.parse.urlsplit(origin)
+            raw = f"{self.headers.get('Host') or ''},{self.headers.get('X-Forwarded-Host') or ''}"
+            hosts = {h.strip().lower() for h in raw.split(',') if h.strip()}
+            if origin == 'null' or (o.netloc or '').lower() not in hosts:
+                return 'Cross-origin request refused'
+        return None
 
     # ── Settings ────────────────────────────────────────────────────────────
 
@@ -1651,7 +1677,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/plain; charset=utf-8')
         self.send_header('Content-Length', len(body))
-        self._cors()
         self.end_headers()
         self.wfile.write(body)
 
@@ -1705,7 +1730,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/plain; charset=utf-8')
         self.send_header('Content-Length', len(body))
-        self._cors()
         self.end_headers()
         self.wfile.write(body)
 
@@ -2044,7 +2068,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.send_header('Cache-Control', 'no-cache')
-        self._cors()
         self.end_headers()
         sent = 0
         while True:
@@ -2238,7 +2261,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.send_header('Cache-Control', 'no-cache')
-        self._cors()
         self.end_headers()
 
         def emit(obj):
@@ -2659,16 +2681,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             raise PermissionError(f'Path outside home directory is not allowed: {resolved}')
         return resolved
 
-    def _tools_exec(self, body):
-        """Execute one agent tool server-side for the chat UI. Shares the
-        implementation (and path sandbox) with the pipeline worker."""
-        sys.path.insert(0, str(ROOT_DIR / 'agent'))
-        import worker as agent_tools
-        name = (body or {}).get('name', '')
-        args = (body or {}).get('args') or {}
-        allowed = set((body or {}).get('allowed') or []) or None
-        self._json(agent_tools.exec_tool(name, args, allowed=allowed))
-
     def _agent_run_start(self, body):
         """Start a server-side agentic run for Chat/Editor/Tasks (Ollama-only).
         Spawns a background thread running worker.ollama_agentic() with its
@@ -2756,7 +2768,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.send_header('Cache-Control', 'no-cache')
-        self._cors()
         self.end_headers()
         if not run:
             try:
@@ -3071,7 +3082,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'application/x-ndjson')
         self.send_header('Cache-Control', 'no-cache')
-        self._cors()
         self.end_headers()
         try:
             req = urllib.request.Request(
@@ -3381,14 +3391,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', len(body))
-        self._cors()
         self.end_headers()
         self.wfile.write(body)
-
-    def _cors(self):
-        self.send_header('Access-Control-Allow-Origin',  '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
 
     def log_message(self, fmt, *args):
         # self.path is unset when the request line itself failed to parse
