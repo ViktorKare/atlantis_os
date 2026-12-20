@@ -7,9 +7,9 @@ argument checks and the same limits (agents can't reach the Atlantis API or
 the local Ollama, results are capped).
 
 Run it locally or over ssh, for example in an MCP client config:
-    {"command": "ssh", "args": ["viktor@server", "python3",
-     "/home/viktor/library/projects/atlantis_os/agent/mcp_server.py",
-     "--groups", "files,web", "--root", "/home/viktor/projects/demo"]}
+    {"command": "ssh", "args": ["you@server", "python3",
+     "/path/to/atlantis_os/agent/mcp_server.py",
+     "--groups", "files,web", "--root", "/path/to/workspace"]}
 
 Options:
     --groups files,web,shell,browser   permission groups to expose (default files,web)
