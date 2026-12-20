@@ -522,6 +522,7 @@ export function initCommandPalette({ addPane, applyLayoutByName, getFocusedEdito
     { label: 'Apply Compare Layout', run: () => applyLayoutByName('Compare') },
   ];
 
+  let previousFocus;
   let filtered = actions;
   let activeIdx = 0;
 
@@ -535,11 +536,13 @@ export function initCommandPalette({ addPane, applyLayoutByName, getFocusedEdito
   }
 
   function runAction(idx) {
-    filtered[idx]?.run();
     close();
+    filtered[idx]?.run();
   }
 
   function open() {
+    if (!overlay.classList.contains('hidden')) return;
+    previousFocus = document.activeElement;
     overlay.classList.remove('hidden');
     input.value = '';
     filtered = actions;
@@ -550,6 +553,7 @@ export function initCommandPalette({ addPane, applyLayoutByName, getFocusedEdito
 
   function close() {
     overlay.classList.add('hidden');
+    previousFocus?.focus({ preventScroll: true });
   }
 
   input.addEventListener('input', () => {

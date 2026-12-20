@@ -185,11 +185,11 @@
       <div id="chat-main">
         <header id="toolbar">
           <div id="thread-switcher-wrap">
-            <button id="thread-switcher-btn">
+            <button id="thread-switcher-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="thread-switcher-menu">
               <span id="thread-switcher-name">New chat</span>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
             </button>
-            <ul id="thread-switcher-menu" hidden></ul>
+            <ul id="thread-switcher-menu" role="menu" aria-label="Chats" hidden></ul>
           </div>
           <div id="toolbar-right">
             <button id="sidebar-toggle-btn" class="icon-btn" title="Toggle thread list">
@@ -208,9 +208,10 @@
           <summary>System prompt</summary>
           <textarea id="system-prompt" placeholder="Enter a system prompt..."></textarea>
         </details>
-        <div id="chat-suggest-chip" class="chat-suggest-chip hidden"></div>
         <div id="chat-window"></div>
         <div id="composer-wrap">
+          <!-- Floats above the composer: showing/hiding it must not resize #chat-window. -->
+          <div id="chat-suggest-chip" class="chat-suggest-chip hidden" role="status" aria-live="polite"></div>
           <div id="input-area">
             <div id="attach-staging-strip" class="attach-staging-strip hidden"></div>
             <textarea id="user-input" placeholder="Type a message... (Enter to send, Shift+Enter for newline)" rows="1"></textarea>

@@ -54,6 +54,7 @@
 /* ── Pane row ──────────────────────────────────────────────────────── */
 
 #code-pane-row-scroll {
+  container-type: inline-size;
   position: relative;
   z-index: 1;
   flex: 1;
@@ -84,6 +85,13 @@
   overflow: hidden;
   min-height: 0;
 }
+@container (max-width: 760px) {
+  #code-pane-row { padding-inline: 10px; gap: 10px; }
+  .code-pane { max-width: calc(100cqw - 20px); }
+  .code-pane-handle { display: none; }
+  .code-tree .tree-row { min-height: 36px; }
+}
+
 .code-pane-header {
   display: flex;
   align-items: center;
@@ -120,6 +128,7 @@
 }
 
 .code-pane-handle {
+  touch-action: none;
   flex-shrink: 0;
   width: 14px;
   margin: 8px -2px;
@@ -137,6 +146,7 @@
   border-radius: 2px;
   transition: background 0.15s;
 }
+.code-pane-handle:focus-visible::after,
 .code-pane-handle:hover::after,
 .code-pane-handle.dragging::after { background: var(--accent); }
 
@@ -160,7 +170,7 @@
 #code-pane-add-menu {
   position: absolute;
   top: 40px;
-  left: 0;
+  right: 0;
   background: var(--bg3);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -201,6 +211,9 @@
   color: var(--text-dim);
 }
 #code-tree-edge-control.hidden { display: none; }
+#code-editor-wrap:has(#code-tree-edge-control:not(.hidden)) #code-pane-row {
+  padding-top: 52px;
+}
 #code-tree-edge-control button {
   background: var(--bg3);
   border: 1px solid var(--border);
@@ -383,10 +396,27 @@
 .code-send-btn { align-self: flex-end; }
 
 /* ── Editor pane tabs + tree pane internals ──────────────────────────── */
-/* .code-tabs, .code-tab, .code-tab-name, .code-tab-close, .tree-list,
-   .tree-item, .tree-row, .tree-icon, .tree-label are already fully styled
-   in web/style.css (lines ~3046-3066 and ~3137-3164, predating this
-   multi-pane feature) and are reused unmodified — not duplicated here. */
+.code-tabs {
+  display: flex;
+  flex: 0 0 34px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  background: var(--bg2);
+}
+.code-tabs .code-tab {
+  flex: none;
+  border-bottom: 2px solid transparent;
+}
+.code-tabs .code-tab.active { border-bottom-color: var(--accent); }
+.code-tabs .code-tab-name {
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
 
 .code-tree-header {
   display: flex;
@@ -430,7 +460,26 @@
   flex-shrink: 0;
 }
 .code-lang-label { color: var(--text-dim); }
-.code-save-label { color: var(--success); }
+.code-save-label {
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-left: 8px;
+}
+.code-save-label.error { color: var(--danger); }
+.code-tree-notice { padding: 6px 10px; overflow-wrap: anywhere; }
+.code-tree .tree-row {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.code-tree .tree-row:hover { background: var(--surface); }
+.code-tree .tree-row:focus-visible,
+.code-tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* ── Skills UI ─────────────────────────────────────────────────────── */
 

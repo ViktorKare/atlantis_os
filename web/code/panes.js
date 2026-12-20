@@ -55,7 +55,9 @@ function openInNearestEditor(path) {
   if (!target) {
     target = addPane('editor');
   }
-  target.controller?.openFile?.(path);
+  target.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  // The editor displays read errors in its status bar.
+  target.controller.openFile(path).catch(() => {});
 }
 
 function refreshTreePanes() {
@@ -93,10 +95,50 @@ function buildPaneEl(pane) {
 function buildHandle(leftPane, rightPane) {
   const handle = document.createElement('div');
   handle.className = 'code-pane-handle';
+  handle.tabIndex = 0;
+  handle.setAttribute('role', 'separator');
+  handle.setAttribute('aria-orientation', 'vertical');
+  handle.setAttribute('aria-label', 'Resize ' + PANE_TITLES[leftPane.type]);
+  handle.setAttribute('aria-valuemin', MIN_WIDTH);
+  handle.setAttribute('aria-valuemax', MAX_WIDTH);
+  const syncValue = () => handle.setAttribute('aria-valuenow', leftPane.width);
+  syncValue();
+  // The preceding separator may have resized this pane since last focus.
+  handle.addEventListener('focus', syncValue);
+
+  function resize(startLeftW, startRightW, dx) {
+    // Both panes must be able to accommodate the same displacement.
+    if (rightPane) {
+      dx = Math.max(MIN_WIDTH - startLeftW, startRightW - MAX_WIDTH,
+        Math.min(dx, MAX_WIDTH - startLeftW, startRightW - MIN_WIDTH));
+    }
+    leftPane.width = clampWidth(startLeftW + dx);
+    leftPane.el.style.width = leftPane.width + 'px';
+    if (rightPane) {
+      rightPane.width = clampWidth(startRightW - dx);
+      rightPane.el.style.width = rightPane.width + 'px';
+    }
+    syncValue();
+  }
+
+  function commitWidths() {
+    preferredWidths[leftPane.type] = leftPane.width;
+    if (rightPane) preferredWidths[rightPane.type] = rightPane.width;
+    persistCurrentLayout();
+  }
+
+  handle.addEventListener('keydown', e => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    resize(leftPane.width, rightPane?.width, e.key === 'ArrowLeft' ? -20 : 20);
+    commitWidths();
+  });
   handle.addEventListener('pointerdown', (e) => {
+    if (!e.isPrimary || e.button !== 0 || handle.classList.contains('dragging')) return;
     e.preventDefault();
     handle.setPointerCapture(e.pointerId);
     handle.classList.add('dragging');
+    const { cursor, userSelect } = document.body.style;
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
     const startX = e.clientX;
@@ -104,27 +146,24 @@ function buildHandle(leftPane, rightPane) {
     const startRightW = rightPane ? rightPane.width : null;
 
     function onMove(ev) {
-      const dx = ev.clientX - startX;
-      leftPane.width = clampWidth(startLeftW + dx);
-      leftPane.el.style.width = leftPane.width + 'px';
-      if (rightPane) {
-        rightPane.width = clampWidth(startRightW - dx);
-        rightPane.el.style.width = rightPane.width + 'px';
-      }
+      if (ev.pointerId !== e.pointerId) return;
+      resize(startLeftW, startRightW, ev.clientX - startX);
     }
-    function onUp() {
+    function onUp(ev) {
+      if (ev.pointerId !== e.pointerId) return;
       handle.classList.remove('dragging');
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
+      document.body.style.cursor = cursor;
+      document.body.style.userSelect = userSelect;
       handle.removeEventListener('pointermove', onMove);
       handle.removeEventListener('pointerup', onUp);
-      preferredWidths[leftPane.type] = leftPane.width;
-      if (rightPane) preferredWidths[rightPane.type] = rightPane.width;
-      persistCurrentLayout();
-      persistPreferredWidths();
+      handle.removeEventListener('pointercancel', onUp);
+      handle.removeEventListener('lostpointercapture', onUp);
+      if (leftPane.width !== startLeftW) commitWidths();
     }
     handle.addEventListener('pointermove', onMove);
     handle.addEventListener('pointerup', onUp);
+    handle.addEventListener('pointercancel', onUp);
+    handle.addEventListener('lostpointercapture', onUp);
   });
   return handle;
 }
@@ -143,11 +182,24 @@ function buildAddControl() {
     </div>`;
   const btn = wrap.querySelector('#code-pane-add-btn');
   const menu = wrap.querySelector('#code-pane-add-menu');
-  btn.addEventListener('click', (e) => { e.stopPropagation(); menu.classList.toggle('hidden'); });
-  wrap.querySelectorAll('[data-add-type]').forEach(b => {
-    b.addEventListener('click', () => { addPane(b.dataset.addType); menu.classList.add('hidden'); });
+  function setOpen(open) {
+    menu.classList.toggle('hidden', !open);
+    btn.setAttribute('aria-expanded', String(open));
+  }
+  setOpen(false);
+  btn.addEventListener('click', e => {
+    e.stopPropagation();
+    setOpen(menu.classList.contains('hidden'));
   });
-  document.addEventListener('click', () => menu.classList.add('hidden'));
+  wrap.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    setOpen(false);
+    btn.focus();
+  });
+  wrap.querySelectorAll('[data-add-type]').forEach(b => {
+    b.addEventListener('click', () => { setOpen(false); addPane(b.dataset.addType); });
+  });
+  document.addEventListener('click', () => setOpen(false));
   return wrap;
 }
 
@@ -170,6 +222,7 @@ function addPane(type) {
   panes.push(pane);
   currentLayoutName = null;
   render();
+  pane.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   renderLayoutBar();
   persistCurrentLayout();
   return pane;

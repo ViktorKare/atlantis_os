@@ -215,6 +215,10 @@ function switchSection(name) {
   const newScrollable = newEl?.querySelector('#chat-window, .editor-area, #settings-main, #home-chat-window, #dbg-log-body');
   if (newScrollable && sectionScrolls[name] != null) {
     newScrollable.scrollTop = sectionScrolls[name];
+  } else if (name === 'chat') {
+    // The thread was rendered while the section was hidden (scrollHeight 0),
+    // so its scroll-to-bottom never took: open on the latest message.
+    chatScrollToBottom();
   }
 
   if (name === 'home')     initHome();
@@ -920,6 +924,7 @@ function homeGreetingText() {
 }
 
 let homeMode = 'chat';  // 'chat' | 'brain'
+let homePick = null;    // { agentId, model } the user chose on Home this session
 
 function initHomeBrainThread() {
   if (brainThread) return;
@@ -986,6 +991,20 @@ async function loadHomePipelineRuns() {
   }
 }
 
+// Fill the Home model picker, preferring `preferred`. A preferred model that is
+// not available right now (e.g. the default agent's Basalt model while Basalt
+// is down) used to leave the picker blank, so Home sends went out with no model;
+// fall back to one that is available instead.
+function renderHomeModelOptions(preferred) {
+  const pick = [preferred, homeModelSelect.value, defaultModelId(), state.model, models[0]]
+    .find(id => id && models.includes(id)) || '';
+  homeModelSelect.innerHTML = models.length
+    ? modelOptionsHtml(pick)
+    : `<option value="">${modelsUnreachable ? 'Could not reach Ollama or any engine' : 'No models found'}</option>`;
+  homeModelSelect.value = pick;
+  syncModelPickerEngine(homeModelSelect);
+}
+
 async function initHome() {
   homeGreeting.textContent = homeGreetingText();
 
@@ -994,18 +1013,44 @@ async function initHome() {
   const capacity  = await currentCapacity();
   const defAgentId = pickDefaultAgentId(capacity);
   const defAgent  = defAgentId ? agents.find(a => a.id === defAgentId) : null;
-  homeAgentSelect.value = defAgent ? defAgent.id : '';
-
-  homeModelSelect.innerHTML = modelSelect.innerHTML;
-  homeModelSelect.value = defAgent ? pickModel(defAgent, capacity) : (defaultModelId() || state.model);
-  syncModelPickerEngine(homeModelSelect);
+  // initHome runs on every visit to Home: keep what the user picked this session
+  // instead of snapping back to the defaults each time they come back.
+  const keepPick = homePick && (!homePick.agentId || agents.some(a => a.id === homePick.agentId));
+  if (keepPick) {
+    homeAgentSelect.value = homePick.agentId;
+    renderHomeModelOptions(homePick.model);
+  } else {
+    homeAgentSelect.value = defAgent ? defAgent.id : '';
+    renderHomeModelOptions(defAgent ? pickModel(defAgent, capacity) : (defaultModelId() || state.model));
+  }
 
   renderHomeRecent();
-  loadHomePipelineRuns();
   renderHomeLayout();
+  homeShowComposerOnPhone();
+  // The pipeline-runs list loads async above the composer; re-anchor after it.
+  loadHomePipelineRuns().then(homeShowComposerOnPhone);
 }
 
+// On phones Home is bottom-anchored (composer last, lists above). When the lists
+// are taller than the screen the content now starts at the top and scrolls
+// (see `safe flex-end` in style.css), so bring the composer into view.
+function homeShowComposerOnPhone() {
+  if (activeSection !== 'home' || !window.matchMedia('(max-width: 720px)').matches) return;
+  if (document.getElementById('section-home').classList.contains('home-active')) return;
+  const main = document.getElementById('home-main');
+  main.scrollTop = main.scrollHeight;
+}
+
+// Rapid double-Enter on Home awaited createThread() twice and opened two
+// threads; one send at a time.
+let homeSending = false;
 async function sendFromHome() {
+  if (homeSending) return;
+  homeSending = true;
+  try { await sendFromHomeInner(); } finally { homeSending = false; }
+}
+
+async function sendFromHomeInner() {
   const raw = homeInput.value.trim();
   if (!raw && homeStaging.isEmpty()) return;
 
@@ -1041,6 +1086,11 @@ async function sendFromHome() {
 
   const agentId = homeAgentSelect.value || null;
   const model   = homeModelSelect.value;
+  // Without a model the new thread would be created and then sit there unsent.
+  if (!model) { flagMissingModel(homeModelSelect); return; }
+  // A chat reply is still streaming: send() would refuse, leaving an empty new
+  // thread behind. Keep the text in the Home box instead.
+  if (isGenerating) return;
 
   await createThread();
   state.selectedAgentId = agentId;
@@ -1125,6 +1175,9 @@ agentSelect.addEventListener('change', () => {
   state.selectedAgentId = id || null;
   const agent = agents.find(a => a.id === id);
   if (agent) {
+    // An agent whose model is offline (e.g. basalt::qwen4 while Basalt is down)
+    // left the picker blank; show it as "(not available now)" instead.
+    if (agent.model && !models.includes(agent.model)) modelSelect.innerHTML = modelOptionsHtml(agent.model);
     modelSelect.value  = agent.model;
     state.model        = agent.model;
     systemPrompt.value = agent.systemPrompt;
@@ -1559,6 +1612,7 @@ async function fetchModels() {
       modelsUnreachable = true;
       models = [];
       modelSelect.innerHTML = '<option value="">Could not reach Ollama or any engine</option>';
+      renderHomeModelOptions('');
     }
     return;
   }
@@ -1572,6 +1626,8 @@ async function fetchModels() {
     if (!models.includes(state.model)) state.model = defaultModelId() || models[0] || '';
     modelSelect.innerHTML = models.length ? modelOptionsHtml(state.model) : '<option value="">No models found</option>';
     modelSelect.value = state.model;
+    // Home copied the list once; keep it in step (keeping its selection when possible).
+    renderHomeModelOptions(homeModelSelect.value);
   }
   syncModelPickerEngine(modelSelect);
   syncModelPickerEngine(homeModelSelect);
@@ -1602,11 +1658,15 @@ async function createThread(temporary = false) {
   // nothing to clean up, and they vanish on their own on next page load
   // since load() only ever populates state.threads from GET /api/threads.
   if (!temporary) await api('POST', '/api/threads', t).catch(() => {});
+  closeMobileSidebarDrawers();
   renderSidebar();
   renderChat();
 }
 
 function switchThread(id) {
+  // On phones the thread list is a drawer over the chat: picking a thread used
+  // to leave it open on top of the conversation you just chose.
+  closeMobileSidebarDrawers();
   state.activeId = id;
   const t = activeThread();
   if (t?.systemPrompt !== undefined) systemPrompt.value = t.systemPrompt || '';
@@ -1615,6 +1675,7 @@ function switchThread(id) {
 }
 
 async function deleteThread(id) {
+  discardLiveTurnFor(id);
   const wasTemporary = state.threads.find(t => t.id === id)?.temporary;
   state.threads = state.threads.filter(t => t.id !== id);
   if (state.activeId === id) state.activeId = state.threads[0]?.id || null;
@@ -1647,14 +1708,57 @@ function renderSidebar() {
   });
 }
 
+// ── Chat — stick-to-bottom scrolling ──────────────────────────────────────────
+// While a reply streams, follow it only if the user is at the bottom. If they
+// scrolled up to read, leave them there and offer a "↓ New output" pill.
+let chatPinned  = true;
+let chatNewPill = null;
+let liveChatTurn = null;   // { threadId, el } — the reply streaming right now, if any
+chatWindow.addEventListener('scroll', () => {
+  chatPinned = chatWindow.scrollHeight - chatWindow.scrollTop - chatWindow.clientHeight < 60;
+  if (chatPinned) hideChatNewPill();
+});
+function hideChatNewPill() {
+  chatNewPill?.remove();
+  chatNewPill = null;
+}
+function chatScrollToBottom() {
+  chatPinned = true;
+  hideChatNewPill();
+  chatWindow.scrollTop = chatWindow.scrollHeight;
+}
+function chatAutoScroll() {
+  if (chatPinned) { chatWindow.scrollTop = chatWindow.scrollHeight; return; }
+  if (chatNewPill) return;
+  chatNewPill = document.createElement('button');
+  chatNewPill.type = 'button';
+  chatNewPill.className = 'log-new-pill chat-new-pill';
+  chatNewPill.textContent = '↓ New output';
+  chatNewPill.addEventListener('click', chatScrollToBottom);
+  document.getElementById('composer-wrap').appendChild(chatNewPill);
+}
+
 // ── Chat — rendering ──────────────────────────────────────────────────────────
 function renderChat() {
   chatWindow.innerHTML = '';
   const t = activeThread();
-  if (!t) return;
+  if (!t) { hideChatNewPill(); return; }
   t.messages.filter(m => m.role !== 'system').forEach(m => {
     addBubble(m.role, m.content, m.meta, m.thinking, m.images);
   });
+  // Back on a thread whose reply is still streaming: show the live turn again.
+  if (liveChatTurn?.threadId === t.id) chatWindow.appendChild(liveChatTurn.el);
+  chatScrollToBottom();
+}
+
+// Status a turn ended with (stopped / failed). Kept on the message's meta, not in
+// its content, so it survives re-renders (thread switches) without being sent
+// back to the model as part of the conversation. The error text is escaped:
+// applyMarkdown does not sanitise.
+function turnStatusMarkdown(response, meta) {
+  let s = meta?.stopped ? '\n\n*(stopped)*' : '';
+  if (meta?.error) s += `${response || s ? '\n\n' : ''}**Error:** ${escHtml(meta.error)}`;
+  return s;
 }
 
 function addBubble(role, content, meta = null, thinking = null, images = null) {
@@ -1668,7 +1772,7 @@ function addBubble(role, content, meta = null, thinking = null, images = null) {
     if (thinking && settings.showThinking) bubble.appendChild(buildThinkingBlock(thinking, true));
     const rd = document.createElement('div');
     rd.className = 'response-content';
-    applyMarkdown(rd, content);
+    applyMarkdown(rd, (content || '') + turnStatusMarkdown(content, meta));
     bubble.appendChild(rd);
   } else {
     bubble.textContent = content;
@@ -1878,7 +1982,37 @@ function renderToolResultBubble(toolWrap, index, result) {
 }
 
 // ── Chat — send / stream ──────────────────────────────────────────────────────
+// Send with no model used to do nothing at all; point at the picker instead.
+function flagMissingModel(select) {
+  if (!select) return;
+  select.classList.remove('needs-attention');
+  void select.offsetWidth;            // restart the animation on repeat presses
+  select.classList.add('needs-attention');
+  select.title = models.length ? 'Pick a model to send' : 'No models available — check Ollama / engines';
+  select.focus();
+}
+
+// Enter still reaches send() while a reply streams (only the button is
+// disabled), and a fast double-Enter got past sendTurn's awaits before
+// isGenerating was set — both started a second, interleaved turn. sendTurn
+// takes the lock early; this wrapper guarantees it is released even if
+// anything in the turn throws, so the composer can never stay locked.
 async function send() {
+  if (isGenerating) return;
+  try {
+    await sendTurn();
+  } catch (err) {
+    console.error('send failed', err);
+  } finally {
+    liveChatTurn      = null;
+    isGenerating      = false;
+    abortController   = null;
+    sendBtn.disabled  = false;
+    abandonBtn.hidden = true;
+  }
+}
+
+async function sendTurn() {
   const text = userInput.value.trim();
   if (!text && chatStaging.isEmpty()) return;
 
@@ -1889,10 +2023,14 @@ async function send() {
     return;
   }
 
-  if (!state.model) return;
+  if (!state.model) { flagMissingModel(modelSelect); return; }
 
   const thread = activeThread();
   if (!thread) return;
+  isGenerating = true;
+  sendBtn.disabled = true;
+  hideSkillSuggestion();
+  dismissedSkillIds.clear();
 
   const isFirstMsg = !thread.messages.some(m => m.role === 'user');
   if (isFirstMsg) {
@@ -1950,8 +2088,16 @@ async function send() {
   bubble.appendChild(responseDiv);
   let thinkingTimer = startChatThinking(responseDiv);
   wrap.appendChild(bubble);
-  chatWindow.appendChild(wrap);
-  chatWindow.scrollTop = chatWindow.scrollHeight;
+  // Everything this turn draws (reply, tool calls, ask_user cards) lives in one
+  // container tied to its thread, so switching threads mid-stream neither loses
+  // the live reply nor leaks it into the other thread: renderChat re-attaches it.
+  const turnEl = document.createElement('div');
+  turnEl.className = 'chat-turn';
+  turnEl.appendChild(wrap);
+  chatWindow.appendChild(turnEl);
+  const turn = liveChatTurn = { threadId: thread.id, el: turnEl, discarded: false };
+  const turnShown = () => turnEl.isConnected && activeSection === 'chat';
+  chatScrollToBottom();  // the user just sent: always follow their own message
 
   abortController = new AbortController();
   const timeoutMs = (settings.timeoutHours || 0) * 3_600_000;
@@ -1961,6 +2107,7 @@ async function send() {
   let streamThinking = '';
   let doneMeta       = null;
   let stopped        = false;
+  let failure        = '';
 
   const sendModel = (agent && agent.fallbackModel) ? pickModel(agent, await currentCapacity()) : state.model;
 
@@ -1981,7 +2128,7 @@ async function send() {
         full += chunk;
         if (streamThinking) responseDiv.textContent = full;
         else updateStreamBubble(bubble, responseDiv, full);
-        chatWindow.scrollTop = chatWindow.scrollHeight;
+        if (turnShown()) chatAutoScroll();
       },
       onThinking(chunk) {
         if (thinkingTimer) { clearInterval(thinkingTimer); thinkingTimer = null; }
@@ -1995,26 +2142,31 @@ async function send() {
           tb.querySelector('.thinking-content').textContent = streamThinking;
           responseDiv.textContent = '';
         }
-        chatWindow.scrollTop = chatWindow.scrollHeight;
+        if (turnShown()) chatAutoScroll();
       },
       onToolEvent(ev) {
         if (ev.phase === 'batch_started') {
-          toolWrap = renderToolCallBubble(chatWindow, ev.calls.map(c => ({ function: { name: c.tool, arguments: c.args } })));
+          toolWrap = renderToolCallBubble(turnEl, ev.calls.map(c => ({ function: { name: c.tool, arguments: c.args } })));
           toolIdx = 0;
+          if (turnShown()) chatAutoScroll();
         } else {
           renderToolResultBubble(toolWrap, toolIdx++, ev.result);
           full = ''; streamThinking = ''; doneMeta = null;
           thinkingTimer = startChatThinking(responseDiv);
         }
       },
-      onClientTool: (name, params) => askUserClientTool(chatWindow, name, params),
+      onClientTool: async (name, params) => {
+        const answer = askUserClientTool(turnEl, name, params);
+        if (turnShown()) chatAutoScroll();
+        return answer;
+      },
     });
     if (error) throw new Error(error);
     full = content;
     doneMeta = { elapsed: Date.now() - t0 };
   } catch (err) {
     if (err.name === 'AbortError' || err.message === 'cancelled') stopped = true;
-    else responseDiv.textContent = `Error: ${err.message}`;
+    else failure = err.message || String(err);
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
     if (thinkingTimer) { clearInterval(thinkingTimer); thinkingTimer = null; }
@@ -2031,14 +2183,24 @@ async function send() {
     tb.querySelector('.thinking-content').textContent = parsed.thinking || '';
   }
 
-  const finalResponse = (parsed.response || '') + (stopped ? '\n\n*(stopped)*' : '');
-  applyMarkdown(responseDiv, finalResponse);
-  wrap.appendChild(buildMeta('assistant', parsed.response || '', doneMeta));
+  // The error used to be written into the bubble and then wiped by the
+  // applyMarkdown below, so a failed turn showed an empty reply.
+  const turnMeta = (stopped || failure)
+    ? { ...(doneMeta || {}), ...(stopped ? { stopped: true } : {}), ...(failure ? { error: failure } : {}) }
+    : doneMeta;
+  applyMarkdown(responseDiv, (parsed.response || '') + turnStatusMarkdown(parsed.response, turnMeta));
+  wrap.appendChild(buildMeta('assistant', parsed.response || '', turnMeta));
   wrap.appendChild(buildBrandMark());
 
-  const asstMsg = { id: uid(), role: 'assistant', content: parsed.response || '', thinking: parsed.thinking, meta: doneMeta };
-  thread.messages.push(asstMsg);
-  if (!thread.temporary) {
+  const asstMsg = { id: uid(), role: 'assistant', content: parsed.response || '', thinking: parsed.thinking, meta: turnMeta };
+  // The thread was cleared or deleted while this reply streamed: drop the reply
+  // instead of attaching it, question-less, to the emptied thread (and its
+  // server copy, and every later request's history).
+  if (turn.discarded) turnEl.remove();
+  else thread.messages.push(asstMsg);
+  // From here the thread re-renders from its messages; the live turn is done.
+  if (liveChatTurn === turn) liveChatTurn = null;
+  if (!thread.temporary && !turn.discarded) {
     api('POST', `/api/threads/${thread.id}/messages`, {
       id: asstMsg.id, role: 'assistant', content: asstMsg.content,
       thinking: asstMsg.thinking,
@@ -2050,16 +2212,22 @@ async function send() {
   abortController   = null;
   sendBtn.disabled  = false;
   abandonBtn.hidden = true;
-  userInput.focus();
-  chatWindow.scrollTop = chatWindow.scrollHeight;
+  // Only reclaim focus if this thread is on screen and the user isn't busy with
+  // another control (or another thread/section) — never yank focus or pop a
+  // mobile keyboard for a reply they aren't looking at.
+  const focusIdle = !document.activeElement || document.activeElement === document.body ||
+                    document.activeElement === sendBtn || document.activeElement === abandonBtn;
+  if (turnShown() && focusIdle) userInput.focus();
+  if (turnShown()) chatAutoScroll();
 }
 
 // ── Chat — events ─────────────────────────────────────────────────────────────
 newChatBtn.addEventListener('click', () => createThread(false));
 newTempChatBtn.addEventListener('click', () => createThread(true));
 
-function bindMobileSidebarToggle(toggleBtn, sidebarEl, backdropEl) {
+function bindMobileSidebarToggle(toggleBtn, sidebarEl, backdropEl, isMobile = () => true) {
   toggleBtn.addEventListener('click', () => {
+    if (!isMobile()) return;
     sidebarEl.classList.toggle('mobile-open');
     backdropEl.classList.toggle('open');
   });
@@ -2069,10 +2237,15 @@ function bindMobileSidebarToggle(toggleBtn, sidebarEl, backdropEl) {
   });
 }
 
+// One button, two layouts: collapse the column on desktop, open the drawer on
+// phones. Toggling both on every click left a stale state that showed up after
+// crossing the 720px breakpoint (e.g. a drawer popping open on rotate).
+const chatLayoutIsMobile = window.matchMedia('(max-width: 720px)');
 sidebarToggleBtn.addEventListener('click', () => {
-  chatSidebar.classList.toggle('collapsed');
+  if (!chatLayoutIsMobile.matches) chatSidebar.classList.toggle('collapsed');
 });
-bindMobileSidebarToggle(sidebarToggleBtn, chatSidebar, document.getElementById('sidebar-mobile-backdrop'));
+bindMobileSidebarToggle(sidebarToggleBtn, chatSidebar, document.getElementById('sidebar-mobile-backdrop'),
+                        () => chatLayoutIsMobile.matches);
 
 bindMobileSidebarToggle(
   document.getElementById('models-sidebar-toggle-btn'),
@@ -2103,8 +2276,12 @@ changeWorkfolderBtn.addEventListener('click', async () => {
 });
 
 function closeToolbarMenus() {
+  // Hand focus back to the switcher if it was inside the menu being closed.
+  const focusWasInMenu = threadSwitcherMenu.contains(document.activeElement);
   threadSwitcherMenu.hidden = true;
   toolbarMoreMenu.hidden    = true;
+  threadSwitcherBtn.setAttribute('aria-expanded', 'false');
+  if (focusWasInMenu) threadSwitcherBtn.focus();
 }
 
 threadSwitcherBtn.addEventListener('click', e => {
@@ -2114,19 +2291,37 @@ threadSwitcherBtn.addEventListener('click', e => {
   if (!opening) return;
 
   threadSwitcherMenu.innerHTML = '';
-  state.threads.filter(t => t.name !== '__brain__').forEach(t => {
+  // Items are keyboard-reachable menu items (see the keydown handler below).
+  const addItem = (html, className, onPick) => {
     const li = document.createElement('li');
-    li.innerHTML = (t.temporary ? TEMP_BADGE : '') + escHtml(t.name);
-    li.className = t.id === state.activeId ? 'active' : '';
-    li.addEventListener('click', () => { switchThread(t.id); closeToolbarMenus(); });
+    li.innerHTML = html;
+    li.className = className;
+    li.setAttribute('role', 'menuitem');
+    li.tabIndex  = -1;
+    li.addEventListener('click', () => { closeToolbarMenus(); onPick(); });
     threadSwitcherMenu.appendChild(li);
+    return li;
+  };
+  state.threads.filter(t => t.name !== '__brain__').forEach(t => {
+    addItem((t.temporary ? TEMP_BADGE : '') + escHtml(t.name), t.id === state.activeId ? 'active' : '',
+            () => switchThread(t.id));
   });
-  const newLi = document.createElement('li');
-  newLi.className   = 'new-chat-item';
-  newLi.textContent = '+ New chat';
-  newLi.addEventListener('click', () => { createThread(); closeToolbarMenus(); });
-  threadSwitcherMenu.appendChild(newLi);
+  addItem('+ New chat', 'new-chat-item', () => createThread());
   threadSwitcherMenu.hidden = false;
+  threadSwitcherBtn.setAttribute('aria-expanded', 'true');
+  (threadSwitcherMenu.querySelector('li.active') || threadSwitcherMenu.firstElementChild)?.focus();
+});
+
+threadSwitcherMenu.addEventListener('keydown', e => {
+  const items = [...threadSwitcherMenu.querySelectorAll('li[role="menuitem"]')];
+  const i = items.indexOf(document.activeElement);
+  const go = n => { e.preventDefault(); items[(n + items.length) % items.length]?.focus(); };
+  if (e.key === 'ArrowDown')      go(i + 1);
+  else if (e.key === 'ArrowUp')   go(i < 0 ? items.length - 1 : i - 1);
+  else if (e.key === 'Home')      go(0);
+  else if (e.key === 'End')       go(items.length - 1);
+  else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); items[i]?.click(); }
+  else if (e.key === 'Tab')       { closeToolbarMenus(); }
 });
 
 toolbarMoreBtn.addEventListener('click', e => {
@@ -2142,13 +2337,32 @@ systemPromptToggleBtn.addEventListener('click', () => {
 });
 
 document.addEventListener('click', closeToolbarMenus);
+// Escape closes whatever overlay is open (menus, mobile drawers, mobile nav).
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  const anyOpen = !threadSwitcherMenu.hidden || !toolbarMoreMenu.hidden ||
+    document.querySelector('.mobile-sidebar-backdrop.open, #nav-rail.open');
+  if (!anyOpen) return;
+  closeToolbarMenus();
+  closeMobileSidebarDrawers();
+  closeMobileNav();
+});
 
 modelSelect.addEventListener('change', () => {
   state.model = modelSelect.value;
   syncModelPickerEngine(modelSelect);
   save(); // persists model to current thread
 });
-homeModelSelect.addEventListener('change', () => syncModelPickerEngine(homeModelSelect));
+homeModelSelect.addEventListener('change', () => {
+  syncModelPickerEngine(homeModelSelect);
+  homePick = { agentId: homeAgentSelect.value, model: homeModelSelect.value };
+});
+// Picking an agent on Home now brings its model along, as it does in Chat.
+homeAgentSelect.addEventListener('change', async () => {
+  const agent = agents.find(a => a.id === homeAgentSelect.value);
+  if (agent) renderHomeModelOptions(pickModel(agent, await currentCapacity()));
+  homePick = { agentId: homeAgentSelect.value, model: homeModelSelect.value };
+});
 // Every other model picker (agent editor, tasks, plans, pipelines, settings) is
 // re-rendered in many places: colour them when they appear or change.
 const MODEL_PICKER_IDS = ['agent-model', 'agent-fallback-model', 'task-model', 'plan-model', 'pd-pm-model',
@@ -2166,9 +2380,21 @@ new MutationObserver(() => {
   requestAnimationFrame(() => { _pickerSyncPending = false; syncAllModelPickers(); });
 }).observe(document.body, { childList: true, subtree: true });
 
+// Clearing or deleting the thread whose reply is streaming: stop that request
+// and make sure its reply is thrown away rather than saved afterwards.
+function discardLiveTurnFor(threadId) {
+  const turn = liveChatTurn;
+  if (!turn || turn.threadId !== threadId) return;
+  turn.discarded = true;
+  turn.el.remove();
+  liveChatTurn = null;
+  abortController?.abort();
+}
+
 clearBtn.addEventListener('click', () => {
   const t = activeThread();
   if (!t) return;
+  discardLiveTurnFor(t.id);
   t.messages = [];
   t.name     = t.temporary ? 'Temporary chat' : 'New chat';
   if (!t.temporary) api('DELETE', `/api/threads/${t.id}/messages`).catch(() => {});
@@ -2183,20 +2409,41 @@ userInput.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
 });
 
+// The full placeholder wraps to two lines in the one-row composer on phones,
+// where it was clipped behind a scrollbar; use a short one at the mobile breakpoint.
+{
+  const fullPlaceholder = userInput.placeholder;
+  const narrow = window.matchMedia('(max-width: 720px)');
+  const syncPlaceholder = () => { userInput.placeholder = narrow.matches ? 'Message…' : fullPlaceholder; };
+  narrow.addEventListener('change', syncPlaceholder);
+  syncPlaceholder();
+}
+
 userInput.addEventListener('input', () => {
   userInput.style.height = 'auto';
   userInput.style.height = Math.min(userInput.scrollHeight, 160) + 'px';
 });
 
 let skillMatchTimer = null;
+let skillMatchSeq   = 0;          // drops replies that arrive after newer input / a send
+const dismissedSkillIds = new Set(); // "Dismiss" holds until the message is sent or cleared
+function hideSkillSuggestion() {
+  clearTimeout(skillMatchTimer);
+  skillMatchSeq++;
+  const chip = document.getElementById('chat-suggest-chip');
+  chip.classList.add('hidden');
+  chip.innerHTML = '';
+}
 userInput.addEventListener('input', () => {
   clearTimeout(skillMatchTimer);
   const text = userInput.value.trim();
   const chip = document.getElementById('chat-suggest-chip');
-  if (!text) { chip.classList.add('hidden'); chip.innerHTML = ''; return; }
+  if (!text) { dismissedSkillIds.clear(); hideSkillSuggestion(); return; }
+  const seq = ++skillMatchSeq;
   skillMatchTimer = setTimeout(async () => {
     let match;
     try { match = await api('POST', '/api/skills/match', { text }); } catch (_) { match = null; }
+    if (seq !== skillMatchSeq) return;
     let skillId = null, skillName = null;
     if (match?.skillId) {
       skillId = match.skillId;
@@ -2208,21 +2455,23 @@ userInput.addEventListener('input', () => {
       const fallback = skills.find(s => (s.triggers || []).some(t => lower.includes(t)));
       if (fallback) { skillId = fallback.id; skillName = fallback.name; }
     }
-    if (skillId) {
+    // Don't re-offer a skill that is already pinned or that was just dismissed.
+    const skillSelect = document.getElementById('skill-select');
+    if (skillId && skillSelect.value !== skillId && !dismissedSkillIds.has(skillId)) {
       chip.classList.remove('hidden');
-      chip.innerHTML = `Use <b>${escHtml(skillName)}</b> skill? <button class="chip-accept">Accept</button><button class="chip-dismiss">Dismiss</button>`;
+      chip.innerHTML = `Use <b>${escHtml(skillName)}</b> skill? <button type="button" class="chip-accept">Accept</button><button type="button" class="chip-dismiss">Dismiss</button>`;
       chip.querySelector('.chip-accept').addEventListener('click', () => {
-        document.getElementById('skill-select').value = skillId;
-        chip.classList.add('hidden');
-        chip.innerHTML = '';
+        skillSelect.value = skillId;
+        hideSkillSuggestion();
+        userInput.focus();
       });
       chip.querySelector('.chip-dismiss').addEventListener('click', () => {
-        chip.classList.add('hidden');
-        chip.innerHTML = '';
+        dismissedSkillIds.add(skillId);
+        hideSkillSuggestion();
+        userInput.focus();
       });
     } else {
-      chip.classList.add('hidden');
-      chip.innerHTML = '';
+      hideSkillSuggestion();
     }
   }, 400);
 });
@@ -5066,15 +5315,19 @@ function renderHomeChat() {
     win.innerHTML = '<p class="brain-empty">Ask anything about this system — its APIs, data, architecture, or current state.</p>';
     return;
   }
-  msgs.forEach(m => appendHomeChatMsgEl(win, m.role, m.content));
+  msgs.forEach(m => appendHomeChatMsgEl(win, m.role, m.content, m.meta));
+  // Coming back to Home mid-reply: re-attach the live turn instead of losing it.
+  if (brainLiveTurn) win.appendChild(brainLiveTurn);
   win.scrollTop = win.scrollHeight;
 }
 
-function appendHomeChatMsgEl(win, role, content) {
+let brainLiveTurn = null;   // the Brain reply streaming right now (a .chat-turn wrapper), if any
+
+function appendHomeChatMsgEl(win, role, content, meta = null) {
   const div = document.createElement('div');
   div.className = `brain-msg brain-msg-${role}`;
   if (role === 'assistant') {
-    div.innerHTML = marked.parse(content || '');
+    div.innerHTML = marked.parse((content || '') + turnStatusMarkdown(content, meta));
   } else {
     div.textContent = content || '';
   }
@@ -5114,10 +5367,17 @@ async function sendHomeBrainMessage(text) {
 
   const assistantDiv = document.createElement('div');
   assistantDiv.className = 'brain-msg brain-msg-assistant';
-  win.appendChild(assistantDiv);
+  // Reply, tool calls and ask_user cards share one layout-transparent wrapper so
+  // renderHomeChat (run whenever Home is shown) can re-attach them mid-stream.
+  const turnEl = document.createElement('div');
+  turnEl.className = 'chat-turn';
+  turnEl.appendChild(assistantDiv);
+  win.appendChild(turnEl);
+  brainLiveTurn = turnEl;
 
   brainAbort = new AbortController();
   let full = '';
+  let stopped = false, failure = '';
 
   // Brain's tools come from the server ('brain' surface): reading and web,
   // no direct writes, since Brain changes files only through its confirm cards.
@@ -5138,7 +5398,8 @@ async function sendHomeBrainMessage(text) {
       },
       onToolEvent(ev) {
         if (ev.phase === 'batch_started') {
-          toolWrap = renderToolCallBubble(win, ev.calls.map(c => ({ function: { name: c.tool, arguments: c.args } })));
+          toolWrap = renderToolCallBubble(turnEl, ev.calls.map(c => ({ function: { name: c.tool, arguments: c.args } })));
+          win.scrollTop = win.scrollHeight;
           toolIdx = 0;
         } else {
           renderToolResultBubble(toolWrap, toolIdx++, ev.result);
@@ -5146,18 +5407,26 @@ async function sendHomeBrainMessage(text) {
           assistantDiv.innerHTML = '';
         }
       },
-      onClientTool: (name, params) => askUserClientTool(win, name, params),
+      onClientTool: (name, params) => {
+        const answer = askUserClientTool(turnEl, name, params);
+        win.scrollTop = win.scrollHeight;
+        return answer;
+      },
     });
     if (error) throw new Error(error);
     full = content;
     renderWithActions(assistantDiv, full);
     win.scrollTop = win.scrollHeight;
   } catch (e) {
-    if (e.name !== 'AbortError' && e.message !== 'cancelled') assistantDiv.textContent = `Error: ${e.message}`;
+    if (e.name !== 'AbortError' && e.message !== 'cancelled') failure = e.message || String(e);
+    else stopped = true;
   }
+  const turnMeta = (stopped || failure) ? { ...(stopped ? { stopped: true } : {}), ...(failure ? { error: failure } : {}) } : null;
+  if (turnMeta) assistantDiv.innerHTML = marked.parse((full || '') + turnStatusMarkdown(full, turnMeta));
 
-  const assistantMsg = { id: uid(), role: 'assistant', content: full };
+  const assistantMsg = { id: uid(), role: 'assistant', content: full, ...(turnMeta ? { meta: turnMeta } : {}) };
   brainThread.messages.push(assistantMsg);
+  if (brainLiveTurn === turnEl) brainLiveTurn = null;
   api('POST', `/api/threads/${brainThread.id}/messages`, assistantMsg).catch(() => {});
 
   brainAbort = null;

@@ -325,7 +325,7 @@ export function createEditorPane(bodyEl, { fileProvider, onFocus } = {}) {
     <div class="code-cm-host"></div>
     <div class="code-editor-statusbar">
       <span class="code-lang-label">plaintext</span>
-      <span class="code-save-label"></span>
+      <span class="code-save-label" role="status"></span>
     </div>`;
   const cmHost = bodyEl.querySelector('.code-cm-host');
   const langLabel = bodyEl.querySelector('.code-lang-label');
@@ -335,46 +335,104 @@ export function createEditorPane(bodyEl, { fileProvider, onFocus } = {}) {
   let view = null;
   let currentPath = null;
 
+  const bar = bodyEl.querySelector('.code-tabs');
+  const scrollPositions = new Map();
+  let openId = 0;
+  let statusTimer;
+  cmHost.addEventListener('focusin', () => onFocus?.());
+
+  function status(text = '', error = false) {
+    clearTimeout(statusTimer);
+    saveLabel.textContent = saveLabel.title = text;
+    saveLabel.classList.toggle('error', error);
+  }
+
   async function save() {
     if (!currentPath || !view) return;
-    await fileProvider.write(currentPath, view.state.doc.toString());
-    saveLabel.textContent = 'Saved';
-    setTimeout(() => { saveLabel.textContent = ''; }, 1200);
+    const path = currentPath;
+    const doc = view.state.doc;
+    status('Saving…');
+    try {
+      await fileProvider.write(path, doc.toString());
+      if (currentPath !== path || view.state.doc !== doc) {
+        if (currentPath === path) status();
+        return;
+      }
+      status('Saved');
+      statusTimer = setTimeout(status, 1200);
+    } catch (err) {
+      if (currentPath === path) status('Save failed: ' + err.message, true);
+    }
   }
 
   function renderTabs() {
-    const bar = bodyEl.querySelector('.code-tabs');
-    bar.innerHTML = [...states.keys()].map(path => {
+    bar.replaceChildren();
+    for (const path of states.keys()) {
       const name = path.split('/').pop();
-      const active = path === currentPath;
-      return `<div class="code-tab${active ? ' active' : ''}" data-path="${path}" title="${path}">
-        <span class="code-tab-name">${name}</span>
-        <button class="code-tab-close" data-path="${path}">×</button>
-      </div>`;
-    }).join('');
-    bar.querySelectorAll('.code-tab').forEach(el =>
-      el.addEventListener('click', e => { if (!e.target.closest('.code-tab-close')) openFile(el.dataset.path); })
-    );
-    bar.querySelectorAll('.code-tab-close').forEach(el =>
-      el.addEventListener('click', e => { e.stopPropagation(); closeTab(el.dataset.path); })
-    );
+      const tab = document.createElement('div');
+      tab.className = 'code-tab' + (path === currentPath ? ' active' : '');
+      tab.dataset.path = path;
+      tab.title = path;
+      tab.innerHTML = `<button type="button" class="code-tab-name"></button>
+        <button type="button" class="code-tab-close">×</button>`;
+      const label = tab.querySelector('.code-tab-name');
+      label.textContent = name;
+      label.setAttribute('aria-pressed', String(path === currentPath));
+      const close = tab.querySelector('.code-tab-close');
+      close.setAttribute('aria-label', 'Close ' + name);
+      tab.addEventListener('click', e => {
+        if (close.contains(e.target)) closeTab(path);
+        else openFile(path);
+      });
+      bar.appendChild(tab);
+    }
+    revealActiveTab();
   }
 
+  function revealActiveTab() {
+    // Only scroll the tab strip, leaving the outer pane row in place.
+    const active = bar.querySelector('.active');
+    if (active) {
+      const bounds = bar.getBoundingClientRect();
+      const rect = active.getBoundingClientRect();
+      if (rect.left < bounds.left) bar.scrollLeft += rect.left - bounds.left;
+      else if (rect.right > bounds.right) bar.scrollLeft += rect.right - bounds.right;
+    }
+  }
+
+  const tabResize = new ResizeObserver(revealActiveTab);
+  tabResize.observe(bar);
+
   async function openFile(path, { initialContent } = {}) {
-    if (currentPath && view) states.set(currentPath, view.state);
+    const id = ++openId;
+    status();
+    if (currentPath === path && view) { view.focus(); return; }
     let state = states.get(path);
     if (!state) {
-      const content = initialContent !== undefined ? (initialContent ?? '') : await fileProvider.read(path);
-      state = EditorState.create({ doc: content, extensions: baseExtensions(path, save) });
-      states.set(path, state);
+      status('Opening ' + path.split('/').pop() + '…');
+      try {
+        const content = initialContent !== undefined ? (initialContent ?? '') : await fileProvider.read(path);
+        // A later click or workspace change supersedes this read. Reject so
+        // callers proposing edits cannot continue against a different file.
+        if (id !== openId) throw new DOMException('Open cancelled', 'AbortError');
+        state = EditorState.create({ doc: content, extensions: baseExtensions(path, save) });
+        states.set(path, state);
+      } catch (err) {
+        if (id === openId) status('Open failed: ' + err.message, true);
+        throw err;
+      }
     }
-    if (!view) {
-      view = new EditorView({ state, parent: cmHost });
-      cmHost.addEventListener('focusin', () => onFocus?.());
-    } else {
-      view.setState(state);
+    if (currentPath && view) {
+      states.set(currentPath, view.state);
+      scrollPositions.set(currentPath, view.scrollSnapshot());
     }
+    if (!view) view = new EditorView({ state, parent: cmHost });
+    else view.setState(state);
+    const snapshot = scrollPositions.get(path);
+    if (snapshot) view.dispatch({ effects: snapshot });
+    else view.scrollDOM.scrollTo(0, 0);
     currentPath = path;
+    status();
     langLabel.textContent = detectLangLabel(path);
     renderTabs();
     view.focus();
@@ -398,12 +456,16 @@ export function createEditorPane(bodyEl, { fileProvider, onFocus } = {}) {
   }
 
   function closeTab(path) {
+    const index = [...states.keys()].indexOf(path);
     states.delete(path);
+    scrollPositions.delete(path);
     if (currentPath === path) {
+      ++openId;
+      status();
       const remaining = [...states.keys()];
       currentPath = null;
       if (remaining.length) {
-        openFile(remaining[remaining.length - 1]);
+        openFile(remaining[index] ?? remaining[index - 1]);
         return;
       }
       view?.destroy();
@@ -414,6 +476,9 @@ export function createEditorPane(bodyEl, { fileProvider, onFocus } = {}) {
   }
 
   function closeAllTabs() {
+    ++openId;
+    status();
+    scrollPositions.clear();
     states.clear();
     currentPath = null;
     view?.destroy();
@@ -430,7 +495,7 @@ export function createEditorPane(bodyEl, { fileProvider, onFocus } = {}) {
     getActiveFile: () => currentPath,
     getOpenFiles: () => [...states.keys()],
     getView: () => view,
-    destroy() { view?.destroy(); },
+    destroy() { ++openId; clearTimeout(statusTimer); tabResize.disconnect(); view?.destroy(); },
   };
 }
 
@@ -450,13 +515,26 @@ export function createTreePane(bodyEl, { fileProvider, openInEditor, onChangeRoo
   let currentRootPath = rootPath;
 
   async function renderLevel(container, dirPath) {
-    const entries = await fileProvider.list(dirPath);
+    const notice = document.createElement('div');
+    notice.className = 'code-tree-notice';
+    notice.setAttribute('role', 'status');
+    notice.textContent = 'Loading…';
+    container.appendChild(notice);
+    let entries;
+    try {
+      entries = await fileProvider.list(dirPath);
+    } catch (err) {
+      notice.textContent = 'Cannot load folder: ' + err.message;
+      return;
+    }
+    if (!entries.length) { notice.textContent = 'Empty folder'; return; }
     const ul = document.createElement('ul');
     ul.className = 'tree-list';
     for (const entry of entries) {
       const li = document.createElement('li');
       li.className = `tree-item tree-${entry.type}`;
-      const row = document.createElement('div');
+      const row = document.createElement('button');
+      row.type = 'button';
       row.className = 'tree-row';
       const icon = document.createElement('span');
       icon.className = 'tree-icon';
@@ -469,20 +547,20 @@ export function createTreePane(bodyEl, { fileProvider, openInEditor, onChangeRoo
       row.appendChild(label);
       li.appendChild(row);
       if (entry.type === 'dir') {
-        let expanded = false;
-        row.addEventListener('click', async () => {
-          expanded = !expanded;
+        row.setAttribute('aria-expanded', 'false');
+        row.addEventListener('click', () => {
+          const expanded = row.getAttribute('aria-expanded') !== 'true';
+          row.setAttribute('aria-expanded', String(expanded));
           icon.textContent = expanded ? '▼' : '▶';
-          const existing = li.querySelector('.tree-list');
-          if (existing) { existing.remove(); return; }
-          await renderLevel(li, entry.path);
+          if (expanded) renderLevel(li, entry.path);
+          else li.lastElementChild.remove();
         });
       } else {
         row.addEventListener('click', () => openInEditor(entry.path));
       }
       ul.appendChild(li);
     }
-    container.appendChild(ul);
+    notice.replaceWith(ul);
   }
 
   function renderRoot() {
