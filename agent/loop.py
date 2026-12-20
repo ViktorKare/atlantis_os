@@ -26,6 +26,7 @@ Internal message format (Ollama-like, with OpenAI-style ids):
 """
 import http.client
 import json
+import re
 import socket
 import ssl
 import threading
@@ -38,6 +39,16 @@ import tool_registry
 STOP_DONE, STOP_STEPS, STOP_CANCELLED, STOP_LENGTH, STOP_ERROR = (
     'done', 'step_limit', 'cancelled', 'length', 'error')
 
+MAX_BAD_CALLS = 2
+
+
+def bad_call_feedback(e):
+    return (f'Your call to {e.tool} could not be read: its arguments were not valid JSON ({e.detail}). '
+            f'Call {e.tool} again with a JSON object whose string values are properly escaped '
+            '(quotes as \\", newlines as \\n). For long file contents, write a shorter file first '
+            'and add the rest with edit_file.')
+
+
 NUDGE_TEXT = ('Please now execute the plan using the available tools. '
               'Call the tools directly — do not describe what you will do.')
 
@@ -48,6 +59,24 @@ class Cancelled(Exception):
 
 class EngineError(Exception):
     pass
+
+
+class BadToolCall(EngineError):
+    """The engine could not parse a tool call the model wrote (Ollama aborts
+    the stream with "invalid arguments in call to tool ..."). The model can
+    fix this, so the loop tells it what went wrong and lets it try again."""
+    def __init__(self, tool, detail):
+        super().__init__(0, f'Invalid arguments in call to tool "{tool}": {detail}')
+        self.tool, self.detail = tool, detail
+
+
+_BAD_CALL_RE = re.compile(r'invalid arguments in call to tool "([^"]+)":?\s*(.*)', re.S | re.I)
+
+
+def bad_tool_call(message):
+    """BadToolCall for an engine message about unparseable tool arguments, else None."""
+    m = _BAD_CALL_RE.search(message or '')
+    return BadToolCall(m.group(1), m.group(2).strip()[:300]) if m else None
 
 
 class CancelToken:
@@ -185,14 +214,18 @@ class OllamaAdapter:
             body['keep_alive'] = self.keep_alive
         try:
             yield from self._read(body, cancel)
+        except BadToolCall:
+            raise
         except EngineError as e:
+            if not e.args[0]:
+                raise
             msg = _error_message(e.args[1])
             if think is not None and 'does not support thinking' in msg:
                 # Newer Ollama rejects `think` on models without a thinking mode.
                 body.pop('think', None)
                 yield from self._read(body, cancel)
                 return
-            raise EngineError(e.args[0], f'Ollama HTTP {e.args[0]}: {msg}')
+            raise bad_tool_call(msg) or EngineError(e.args[0], f'Ollama HTTP {e.args[0]}: {msg}')
 
     def _read(self, body, cancel):
         n = 0
@@ -204,7 +237,7 @@ class OllamaAdapter:
             except ValueError:
                 continue
             if chunk.get('error'):
-                raise EngineError(0, f"Ollama: {chunk['error']}")
+                raise bad_tool_call(chunk['error']) or EngineError(0, f"Ollama: {chunk['error']}")
             msg = chunk.get('message') or {}
             if msg.get('content'):
                 yield 'content', msg['content']
@@ -280,7 +313,8 @@ class OpenAIAdapter:
                         yield 'finish', 'length' if choice['finish_reason'] == 'length' else 'stop'
         except EngineError as e:
             if e.args[0]:
-                raise EngineError(e.args[0], f'{self.name} HTTP {e.args[0]}: {_error_message(e.args[1])}')
+                msg = _error_message(e.args[1])
+                raise bad_tool_call(msg) or EngineError(e.args[0], f'{self.name} HTTP {e.args[0]}: {msg}')
             raise
         if calls:
             yield 'tool_calls', [{'id': c['id'] or f'call_{i}', 'name': c['name'], 'arguments': c['arguments']}
@@ -470,6 +504,7 @@ def run_agent(adapter, model, messages, tools, exec_tool, *, emit=None, cancel=N
     budget = int(context * 0.8) if context else 0
     nudged = not nudge
     used_tools = False
+    bad_calls = 0
     last_text, all_text, thinking, usage = '', [], [], {}
 
     for step in range(1, max_steps + 1):
@@ -505,6 +540,19 @@ def run_agent(adapter, model, messages, tools, exec_tool, *, emit=None, cancel=N
         except Cancelled:
             flush()
             return Result(''.join(all_text + text), STOP_CANCELLED, 'cancelled', step, usage)
+        except BadToolCall as e:
+            flush()
+            bad_calls += 1
+            if bad_calls > MAX_BAD_CALLS:
+                return Result(''.join(all_text + text), STOP_ERROR, f'{e.args[1]} (gave up after '
+                              f'{MAX_BAD_CALLS} retries)', step, usage)
+            emit({'type': 'tool_call_rejected', 'stepIndex': step_idx, 'tool': e.tool, 'reason': e.detail})
+            partial = ''.join(text)
+            if partial:
+                all_text.append(partial)
+                msgs.append({'role': 'assistant', 'content': partial})
+            msgs.append({'role': 'user', 'content': bad_call_feedback(e)})
+            continue
         except EngineError as e:
             flush()
             return Result(''.join(all_text), STOP_ERROR, e.args[-1], step, usage)

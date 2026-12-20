@@ -215,6 +215,49 @@ def cancel_while_server_is_silent():
     assert res.stop_reason == 'cancelled' and took < 2.5, (res, took)
 
 @case
+def unreadable_tool_call_is_retried():
+    bad = loop.BadToolCall('write_file', "invalid character '<' looking for beginning of value")
+    a = Script([('content', 'Plan done. '), ('raise', bad)],
+               [call('write_file', {'path': 'plan.md', 'content': '<h1>Plan</h1>'})], [('content', 'Saved.')])
+    res, ran, ev = run(a, tools=tool_registry.toolset('pipeline', {'files': True}))
+    assert res.stop_reason == 'done' and res.text == 'Saved.', res
+    assert ran == [('write_file', {'path': 'plan.md', 'content': '<h1>Plan</h1>'})]
+    feedback = a.sent[1][-1]
+    assert feedback['role'] == 'user' and 'could not be read' in feedback['content']
+    assert a.sent[1][-2] == {'role': 'assistant', 'content': 'Plan done. '}
+    assert any(e['type'] == 'tool_call_rejected' for e in ev)
+
+@case
+def unreadable_tool_calls_give_up_eventually():
+    bad = loop.BadToolCall('write_file', 'nope')
+    res, _, _ = run(Script(*[[('raise', bad)]] * 5))
+    assert res.stop_reason == 'error' and 'gave up after 2 retries' in res.error, res
+
+@case
+def ollama_stream_error_becomes_bad_tool_call():
+    """The exact error Ollama sent in a failed pipeline run on 2026-12-19."""
+    class Broken(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.send_response(200); self.end_headers()
+            self.wfile.write(json.dumps({'message': {'content': 'Writing it. '}}).encode() + b'\n')
+            self.wfile.write(json.dumps({'error': 'invalid arguments in call to tool "write_file": invalid '
+                             "character '<' looking for beginning of value\nrepair failed to produce valid "
+                             'JSON arguments'}).encode() + b'\n')
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Broken)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        events = list(loop.OllamaAdapter(f'http://127.0.0.1:{srv.server_port}').stream('m', USER, TOOLS))
+    except loop.BadToolCall as e:
+        assert e.tool == 'write_file' and "invalid character '<'" in e.detail
+    else:
+        raise AssertionError(f'no BadToolCall, got {events}')
+    finally:
+        srv.shutdown()
+
+@case
 def anthropic_message_conversion():
     system, msgs = loop.AnthropicAdapter._messages([
         {'role': 'system', 'content': 'S'}, {'role': 'user', 'content': 'go'},
