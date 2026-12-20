@@ -1162,11 +1162,30 @@ def get_live_turns(run_id):
         ).fetchall())
     return rows
 
+def agent_rules_text(agent, cap=2000):
+    """An agent's own instructions (system prompt, goal, expected output) for whoever
+    checks its work, shortened to `cap` characters. '' when it has none."""
+    if not agent:
+        return ''
+    parts = []
+    if (agent.get('system_prompt') or '').strip():
+        parts.append(agent['system_prompt'].strip())
+    if (agent.get('agent_goal') or '').strip():
+        parts.append(f'Goal: {agent["agent_goal"].strip()}')
+    if (agent.get('expected_output') or '').strip():
+        parts.append(f'Expected output: {agent["expected_output"].strip()}')
+    text = '\n'.join(parts)
+    return text if len(text) <= cap else text[:cap].rstrip() + ' [...]'
+
 def build_orchestrator_prompt(pipeline, roster_agents, turns, workspace_diff):
+    def _instructions(a):
+        text = ' '.join((a.get('system_prompt') or '').split())
+        return text if len(text) <= 600 else text[:600].rstrip() + ' [...]'
     roster_lines = [
         f'- id={a["id"]} name="{a["name"]}" role="{a.get("role") or "(none)"}" '
         f'goal="{a.get("agent_goal") or "(none)"}" '
         f'expected_output="{a.get("expected_output") or "(none)"}"'
+        + (f'\n  instructions: "{_instructions(a)}"' if _instructions(a) else '')
         for a in roster_agents
     ]
     roster_text = '\n'.join(roster_lines) or '(roster is empty)'
@@ -1200,7 +1219,11 @@ def build_orchestrator_prompt(pipeline, roster_agents, turns, workspace_diff):
         'you specify will invalidate every turn after it. Otherwise leave it null or omit it.\n'
         'Be strict: keep each agent scoped to its stated role/goal/expected_output — reject scope creep '
         '(e.g. a planner writing implementation code, or a developer redesigning the plan) by routing '
-        'to the right agent instead of letting one agent do everyone\'s job.'
+        'to the right agent instead of letting one agent do everyone\'s job.\n'
+        'Each agent\'s own instructions are in the roster. When a turn\'s output or workspace diff shows '
+        'that the agent broke them (a rule it was given, a "do not", a required format or place for its '
+        'files), do not treat that work as done: invoke the agent again with a correction that names '
+        'the rule, or route the work to the agent it belongs to.'
     )}]
 
 def parse_orchestrator_decision(raw, roster_ids):
@@ -2440,10 +2463,21 @@ def execute_job(job):
                             f'the previous one, changed only where updated upstream outputs require it. '
                             f'Reject it if it rewrites or drifts beyond that.\n\n'
                         )
+                _rules = agent_rules_text(agent, cap=max(1500, pm_cap // 2))
+                _rules_line = (
+                    f'The agent\'s own instructions (what it was told to do and not to do):\n'
+                    f'"""\n{_rules}\n"""\n'
+                    + (f'It also followed the skill "{skill.get("name", "")}" this step.\n' if skill else '')
+                    + 'Fail the step if the output or the files break these instructions (for example '
+                    'doing another role\'s job, ignoring a "do not" rule, a required format or where its '
+                    'files belong), and name the broken rule in "reason".\n\n'
+                    if _rules else ''
+                )
                 pm_msgs = [{'role': 'user', 'content': (
                     f'You are the strict Pipeline Manager for: "{pipeline["goal"]}"\n'
                     f'{_position_line}\n'
                     f'Task assigned to agent: {step["task"]}\n\n'
+                    f'{_rules_line}'
                     f'{_next_line}\n\n'
                     f'{_fb_line}'
                     f'{_hist_line}'

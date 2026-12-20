@@ -243,6 +243,21 @@ def pipelines_get_their_own_folder():
             w.get_fs_root, w.db_session = saved_root, saved_db
 
 @case
+def checkers_see_agent_instructions():
+    w = _worker()
+    planner = {'id': 'p1', 'name': 'Planner', 'role': 'planner',
+               'system_prompt': 'Only make the plan, do not write code.\nStore plans in your zone.',
+               'agent_goal': 'A plan', 'expected_output': 'PLAN.md'}
+    text = w.agent_rules_text(planner)
+    assert 'do not write code' in text and 'Goal: A plan' in text and 'Expected output: PLAN.md' in text
+    assert w.agent_rules_text({'system_prompt': 'x' * 50}, cap=20).endswith('[...]')
+    assert w.agent_rules_text({}) == '' and w.agent_rules_text(None) == ''
+    msgs = w.build_orchestrator_prompt({'goal': 'Site'}, [planner], [], '')
+    body = msgs[0]['content']
+    assert 'instructions: "Only make the plan, do not write code. Store plans in your zone."' in body, body[:600]
+    assert 'broke them' in body
+
+@case
 def new_loop_on_by_default():
     w = _worker()
     assert all(w.new_loop_enabled({}, s) for s in w.NEW_LOOP_SURFACES)
