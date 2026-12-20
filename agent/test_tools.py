@@ -90,6 +90,15 @@ def bool_is_not_an_integer():
     assert args is None
 
 @case
+def step_limit_setting():
+    w = _worker()
+    assert w.agent_max_steps({}) == 200 and w.agent_max_steps(None) == 200
+    assert w.agent_max_steps({'agentMaxSteps': '25'}) == 25
+    assert w.agent_max_steps({'agentMaxSteps': 9999}) == 500
+    assert w.agent_max_steps({'agentMaxSteps': 'x'}) == 200
+    assert '25 model calls' in w.step_limit_error(25)
+
+@case
 def browser_tools_only_with_playwright():
     saved = reg._browser_ok
     try:

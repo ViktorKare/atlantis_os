@@ -879,16 +879,12 @@ def run_new_loop(provider, model, cred, msgs, use_tools, step_idx, job_id, work_
     cancel = agent_loop.CancelToken(is_cancelled or (lambda: job_cancel_requested(job_id)), interval=1.0)
     adapter = adapter_for(provider, cred, num_ctx, cfg, model)
     try:
-        max_steps = int((cfg or {}).get('agentMaxSteps') or MAX_AGENT_STEPS)
-    except (TypeError, ValueError):
-        max_steps = MAX_AGENT_STEPS
-    try:
         res = agent_loop.run_agent(
             adapter, model, msgs, use_tools or [],
             lambda name, args, c: exec_tool(name, args, work_root=work_root, cancel=c),
             emit=emit, cancel=cancel, client_tool_names=client_tool_names or (),
             request_client_tool=request_client_tool, think=think, options=extra_options,
-            max_steps=max(1, min(50, max_steps)), nudge=nudge, step_idx=step_idx)
+            max_steps=agent_max_steps(cfg), nudge=nudge, step_idx=step_idx)
     finally:
         if batched:
             batched.flush()
@@ -911,11 +907,12 @@ def llm_agentic(provider, model, cred, msgs, use_tools, step_idx, job_id, work_r
         return None, f'No engine "{cred}" in Settings > Engines (model {model})'
     if provider == 'engine':
         return openai_agentic(cred, model, msgs, use_tools, step_idx, job_id,
-                              work_root=work_root, num_ctx=num_ctx)
+                              work_root=work_root, num_ctx=num_ctx, max_steps=agent_max_steps(cfg))
     if provider == 'anthropic':
-        return anthropic_agentic(cred, model, msgs, use_tools, step_idx, job_id, work_root=work_root)
+        return anthropic_agentic(cred, model, msgs, use_tools, step_idx, job_id, work_root=work_root,
+                                 max_steps=agent_max_steps(cfg))
     return ollama_agentic(cred, model, msgs, use_tools, step_idx, job_id,
-                          num_ctx=num_ctx, work_root=work_root)
+                          num_ctx=num_ctx, work_root=work_root, max_steps=agent_max_steps(cfg))
 
 def resolve_llm(tier, messages, router, cfg, default_model):
     """Returns (provider, model, endpoint_or_apikey)."""
@@ -1244,9 +1241,22 @@ def ollama_http_error(e):
 def think_unsupported(err):
     return 'does not support thinking' in (err or '')
 
-MAX_AGENT_STEPS = 10
-STEP_LIMIT_ERROR = (f'Stopped after {MAX_AGENT_STEPS} model calls without finishing '
-                    '(step limit). The task may be only partly done.')
+MAX_AGENT_STEPS = 200        # default model calls per run (Settings > Agent loop > Step limit)
+MAX_AGENT_STEPS_CAP = 500
+
+def agent_max_steps(cfg):
+    """The step limit from Settings (agentMaxSteps), for every loop, classic or new."""
+    try:
+        n = int((cfg or {}).get('agentMaxSteps') or MAX_AGENT_STEPS)
+    except (TypeError, ValueError):
+        n = MAX_AGENT_STEPS
+    return max(1, min(MAX_AGENT_STEPS_CAP, n))
+
+def step_limit_error(n=MAX_AGENT_STEPS):
+    return (f'Stopped after {n} model calls without finishing '
+            '(step limit). The task may be only partly done.')
+
+STEP_LIMIT_ERROR = step_limit_error()
 
 def tool_result_cap(num_ctx=0):
     """Most characters of one tool result the model gets to see. With a small
@@ -1279,7 +1289,7 @@ def parse_tool_args(args):
 
 def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_ctx=0, work_root=None,
                     emit=None, is_cancelled=None, client_tool_names=None, request_client_tool=None,
-                    unload_after=True, think=None, extra_options=None, nudge=True):
+                    unload_after=True, think=None, extra_options=None, nudge=True, max_steps=0):
     """Agentic loop: call Ollama, execute tool calls, repeat until done.
     `use_tools` is the list of tool defs this agent may use (empty/None = no tools).
     Logs step_chunk, step_thinking and tool_call events. Returns (output_text, error).
@@ -1321,7 +1331,7 @@ def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_
     cap = tool_result_cap(num_ctx)
     last_cancel_check = time.monotonic()
 
-    for _ in range(MAX_AGENT_STEPS):
+    for _ in range(max_steps or MAX_AGENT_STEPS):
         content_parts = []
         tool_calls = []
         pending_chunks = []
@@ -1437,11 +1447,11 @@ def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_
     final = '\n\n'.join(filter(None, all_output))
     # Thinking models can exhaust the generation in the thinking channel and
     # leave content empty — the tail of the reasoning beats returning nothing.
-    return final or ''.join(all_thinking), (None if finished else STEP_LIMIT_ERROR)
+    return final or ''.join(all_thinking), (None if finished else step_limit_error(max_steps or MAX_AGENT_STEPS))
 
 def openai_agentic(engine, model, messages, use_tools, step_idx, job_id, work_root=None,
                    emit=None, is_cancelled=None, client_tool_names=None, request_client_tool=None,
-                   think=None, extra_options=None, nudge=True, num_ctx=0):
+                   think=None, extra_options=None, nudge=True, num_ctx=0, max_steps=0):
     """Agentic loop for an OpenAI-compatible engine (Basalt, llama.cpp, vLLM...).
     Same hooks and return value as ollama_agentic; tool calls and results are
     matched by tool_call_id, which these servers require."""
@@ -1457,7 +1467,7 @@ def openai_agentic(engine, model, messages, use_tools, step_idx, job_id, work_ro
     cap = tool_result_cap(num_ctx)
     last_cancel_check = time.monotonic()
 
-    for _ in range(MAX_AGENT_STEPS):
+    for _ in range(max_steps or MAX_AGENT_STEPS):
         content_parts, tool_calls, pending = [], [], []
         body = engines.chat_body(model, msgs, tools=tools, think=think, options=extra_options)
         try:
@@ -1524,7 +1534,7 @@ def openai_agentic(engine, model, messages, use_tools, step_idx, job_id, work_ro
                          'content': tool_result_text(result, cap)})
 
     final = '\n\n'.join(filter(None, all_output))
-    return final or ''.join(all_thinking), (None if finished else STEP_LIMIT_ERROR)
+    return final or ''.join(all_thinking), (None if finished else step_limit_error(max_steps or MAX_AGENT_STEPS))
 
 def ollama_unload(ollama_ep, model):
     """Tell Ollama to evict the model from VRAM immediately."""
@@ -1584,7 +1594,7 @@ def to_anthropic_tools(tools):
         for t in (tools or [])
     ]
 
-def anthropic_agentic(api_key, model, messages, use_tools, step_idx, job_id, work_root=None):
+def anthropic_agentic(api_key, model, messages, use_tools, step_idx, job_id, work_root=None, max_steps=0):
     """Agentic loop using Anthropic /v1/messages streaming. `use_tools` is the
     list of ollama-format tool defs this agent may use. Returns (output, error)."""
     if not api_key:
@@ -1606,7 +1616,7 @@ def anthropic_agentic(api_key, model, messages, use_tools, step_idx, job_id, wor
     finished = False
     cap = tool_result_cap()
 
-    for _ in range(MAX_AGENT_STEPS):
+    for _ in range(max_steps or MAX_AGENT_STEPS):
         body = {'model': model, 'max_tokens': 8192, 'messages': ant_msgs, 'stream': True}
         if system_text:
             body['system'] = system_text
@@ -1695,7 +1705,7 @@ def anthropic_agentic(api_key, model, messages, use_tools, step_idx, job_id, wor
                                   **({'is_error': True} if is_error else {})})
         ant_msgs.append({'role': 'user', 'content': tool_results})
 
-    return '\n\n'.join(filter(None, all_output)), (None if finished else STEP_LIMIT_ERROR)
+    return '\n\n'.join(filter(None, all_output)), (None if finished else step_limit_error(max_steps or MAX_AGENT_STEPS))
 
 def anthropic_once(api_key, model, messages, max_tokens=1024):
     """Non-streaming Anthropic call for PM review (and apply-model merges, which pass a

@@ -642,8 +642,8 @@
             <div class="settings-field toggle-field"><label for="setting-loop-editor">Code editor</label><input type="checkbox" id="setting-loop-editor"></div>
             <div class="settings-field toggle-field"><label for="setting-loop-pipeline">Pipelines</label><input type="checkbox" id="setting-loop-pipeline"></div>
             <div class="settings-field">
-              <label for="setting-agent-max-steps">Step limit <span class="label-hint">(model calls per run, new loop only)</span></label>
-              <input type="number" id="setting-agent-max-steps" min="1" max="50" step="1">
+              <label for="setting-agent-max-steps">Step limit <span class="label-hint">(model calls per run, every loop; default 200)</span></label>
+              <input type="number" id="setting-agent-max-steps" min="1" max="500" step="1">
             </div>
           </div>
 

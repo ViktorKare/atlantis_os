@@ -2478,11 +2478,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     if engine is None:
                         raise RuntimeError(f'No engine "{engine_id}" in Settings > Engines')
                     output, err = agent_tools.openai_agentic(
-                        engine, engine_model, messages, tools, 0, run_id, num_ctx=num_ctx, **hooks)
+                        engine, engine_model, messages, tools, 0, run_id, num_ctx=num_ctx,
+                        max_steps=agent_tools.agent_max_steps(cfg), **hooks)
                 else:
                     output, err = agent_tools.ollama_agentic(
                         agent_tools.resolve_ollama_endpoint(cfg), model, messages, tools, 0, run_id,
-                        num_ctx=num_ctx, unload_after=False, **hooks)
+                        num_ctx=num_ctx, unload_after=False, max_steps=agent_tools.agent_max_steps(cfg), **hooks)
             except Exception as e:
                 output, err = None, str(e)
             if output and err and err.startswith(('Stopped after', 'The model stopped because')):
