@@ -4,7 +4,7 @@ Atlantis OS — Job Worker Daemon
 Run alongside server.py: python3 worker.py
 Polls the jobs table and executes pipeline runs in the background.
 """
-import json, os, re, sqlite3, time, datetime, difflib, hashlib, urllib.request, urllib.parse, urllib.error, signal, subprocess, sys, contextlib
+import json, os, re, shutil, sqlite3, time, datetime, difflib, hashlib, urllib.request, urllib.parse, urllib.error, signal, subprocess, sys, contextlib
 from pathlib import Path
 
 BASE_DIR = Path(__file__).parent          # agent/
@@ -23,12 +23,22 @@ install_crash_handler('worker', logger)
 # ── DB ────────────────────────────────────────────────────────────────────────
 
 def get_db():
+    # timeout=30: wait out a long write or checkpoint instead of failing after 5 s.
+    # WAL is set once by the server (it is stored in the file), not on every connect.
     conn = sqlite3.connect(str(DB_FILE), timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA journal_mode=WAL')
     conn.execute('PRAGMA foreign_keys=ON')
-    conn.execute('PRAGMA busy_timeout=5000')
     return conn
+
+_db_keepalive = None
+
+def open_db_keepalive():
+    """Keep one idle connection open for the worker's lifetime, so closing the
+    connection after each event write is never the last close (sqlite checkpoints
+    and deletes the WAL on the last close, which stalls everyone else)."""
+    global _db_keepalive
+    if _db_keepalive is None:
+        _db_keepalive = sqlite3.connect(str(DB_FILE), timeout=30, check_same_thread=False)
 
 @contextlib.contextmanager
 def db_session():
@@ -957,6 +967,25 @@ def loop_exit_reason(lcfg, verdict, output, iteration, prev_hash, loop_chars):
     if lcfg['tokenBudget'] and loop_chars // 4 >= lcfg['tokenBudget']:
         return 'budget'
     return None
+
+_env_note = None
+
+def environment_note():
+    """One line telling a shell-using agent which common programs this machine
+    has, so it does not plan around ones that are missing (a Validation step
+    once spent its turns on `node` and the browser tools, neither installed)."""
+    global _env_note
+    if _env_note is None:
+        progs = ['python3', 'pip3', 'node', 'npm', 'npx', 'git', 'curl']
+        have = [p for p in progs if shutil.which(p)]
+        missing = [p for p in progs if p not in have]
+        note = f'Programs on this machine: {", ".join(have) or "none of the usual ones"}.'
+        if missing:
+            note += f' Not installed: {", ".join(missing)}. Do not try to use those.'
+        if not tool_registry.browser_available():
+            note += ' There is no browser here, so test web pages by reading their files.'
+        _env_note = note
+    return _env_note
 
 def job_cancel_requested(job_id):
     with db_session() as db:
@@ -2047,13 +2076,15 @@ def execute_job(job):
                     if agent_tools_cfg.get('files') or agent_tools_cfg.get('shell'):
                         tool_lines.append(
                             f'WORKSPACE ROOT: {work_root} — every file path MUST start with this prefix.')
+                        if agent_tools_cfg.get('shell'):
+                            tool_lines.append(environment_note())
                         if user_fb:
                             tool_lines.append(
                                 'REVISION RUN: the previous run\'s files already exist under the '
                                 'workspace root. Read them first and edit them in place with minimal '
                                 'changes — do NOT recreate, regenerate, or rewrite files the feedback '
                                 'does not require you to touch.')
-                    if agent_tools_cfg.get('browser'):
+                    if agent_tools_cfg.get('browser') and tool_registry.browser_available():
                         tool_lines.append(
                             'Browser tools drive a real headless Chromium: browser_navigate first, then use '
                             'the numbered element refs from the snapshot with browser_click / browser_type. '
@@ -2506,6 +2537,8 @@ def execute_dynamic_job(job, pipeline, all_agents, cfg, router, base_ctx, pm_mod
                 agent_tools = build_tools(agent_tools_cfg)
                 if agent_tools and (agent_tools_cfg.get('files') or agent_tools_cfg.get('shell')):
                     sys_parts.append(f'WORKSPACE ROOT: {work_root} — every file path MUST start with this prefix.')
+                if agent_tools and agent_tools_cfg.get('shell'):
+                    sys_parts.append(environment_note())
 
                 user_parts = [f'Your task this turn: {decision.get("instructions", "")}']
                 if workspace_diff:
@@ -2576,6 +2609,7 @@ def main():
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT,  handle_signal)
     logger.info(f'Atlantis OS Worker — watching {DB_FILE}')
+    open_db_keepalive()
     # The server creates the schema; the launcher starts us alongside it, so on
     # a fresh install the tables may not exist yet. Wait rather than crash-loop.
     while RUNNING:

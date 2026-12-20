@@ -89,6 +89,32 @@ def bool_is_not_an_integer():
     args, err = reg.validate_args('browser_click', {'ref': True})
     assert args is None
 
+@case
+def browser_tools_only_with_playwright():
+    saved = reg._browser_ok
+    try:
+        perms = {'files': True, 'browser': True}
+        reg._browser_ok = False
+        got = names('pipeline', perms)
+        assert 'read_file' in got and not any(n.startswith('browser_') for n in got), got
+        reg._browser_ok = True
+        assert 'browser_navigate' in names('pipeline', perms)
+    finally:
+        reg._browser_ok = saved
+
+@case
+def environment_note_names_missing_programs():
+    w = _worker()
+    saved_note, saved_which, saved_ok = w._env_note, w.shutil.which, reg._browser_ok
+    try:
+        w._env_note, reg._browser_ok = None, False
+        w.shutil.which = lambda p: '/usr/bin/' + p if p in ('python3', 'git') else None
+        note = w.environment_note()
+        assert 'python3, git' in note and 'Not installed:' in note and 'node' in note, note
+        assert 'no browser' in note, note
+    finally:
+        w._env_note, w.shutil.which, reg._browser_ok = saved_note, saved_which, saved_ok
+
 # ── loop helpers (worker.py) ─────────────────────────────────────────────────
 def _worker():
     import worker

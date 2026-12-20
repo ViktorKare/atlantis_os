@@ -118,13 +118,28 @@ _AGENT_RUN_CLIENT_TOOL_TIMEOUT = 1800  # seconds a pending client-tool call may 
 
 # ── Database ───────────────────────────────────────────────────────────────────
 
+# Seconds a connection waits for a lock before "database is locked". A running
+# pipeline writes its event log often, and on a spinning disk a write or a WAL
+# checkpoint can hold the lock for more than sqlite's default 5 s.
+DB_LOCK_TIMEOUT = 30
+_db_keepalive = None
+
+def open_db_keepalive():
+    """Set WAL once (it is stored in the file) and keep one idle connection open
+    for the server's lifetime. Without it, every request's close can be the last
+    one, and sqlite then checkpoints and deletes the WAL, which the next request
+    has to wait for."""
+    global _db_keepalive
+    if _db_keepalive is None:
+        _db_keepalive = sqlite3.connect(str(DB_FILE), timeout=DB_LOCK_TIMEOUT, check_same_thread=False)
+        _db_keepalive.execute('PRAGMA journal_mode=WAL')
+
 @contextlib.contextmanager
 def get_db():
     # sqlite3.Connection as a context manager only manages the transaction,
     # not the connection lifetime — close explicitly to avoid leaking fds.
-    conn = sqlite3.connect(str(DB_FILE), check_same_thread=False)
+    conn = sqlite3.connect(str(DB_FILE), timeout=DB_LOCK_TIMEOUT, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA journal_mode=WAL')
     conn.execute('PRAGMA foreign_keys=ON')
     try:
         with conn:
@@ -134,6 +149,7 @@ def get_db():
 
 def init_db():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    open_db_keepalive()
     with get_db() as db:
         db.executescript('''
             CREATE TABLE IF NOT EXISTS settings (

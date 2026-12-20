@@ -9,6 +9,7 @@ A tool belongs to a permission group (an agent's `tools` setting, e.g.
 (ask_user, the editor's propose_* review cards) instead of running on the
 server.
 """
+import importlib.util
 import json
 
 EDIT_REGION_HELP = (
@@ -150,13 +151,25 @@ def tool_def(name):
         'parameters': {'type': 'object', 'properties': t['properties'], 'required': t['required']}}}
 
 
+_browser_ok = None
+
+def browser_available():
+    """Whether Playwright is installed. Without it the browser tools can only fail,
+    so they are left out rather than offered to a model that will try them."""
+    global _browser_ok
+    if _browser_ok is None:
+        _browser_ok = importlib.util.find_spec('playwright') is not None
+    return _browser_ok
+
+
 def tool_names(surface, perms):
     """Tool names a run on `surface` may use, given an agent's permission groups."""
     groups = SURFACES.get(surface)
     if groups is None:
         raise ValueError(f'unknown surface: {surface}')
     perms = FIXED_PERMS.get(surface, perms) or {}
-    names = [n for g, ns in groups.items() if perms.get(g) for n in ns]
+    names = [n for g, ns in groups.items() if perms.get(g) and (g != 'browser' or browser_available())
+             for n in ns]
     if names and surface in ASK_SURFACES:
         names.insert(0, 'ask_user')
     return names
