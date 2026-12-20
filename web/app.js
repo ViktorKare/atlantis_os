@@ -382,6 +382,8 @@ function initSettingsForm() {
   }
   const retEl = document.getElementById('setting-pipeline-retries');
   if (retEl) retEl.value = settings.pipelineMaxRetries ?? 3;
+  const pipeFolder = document.getElementById('setting-pipelines-folder');
+  if (pipeFolder) pipeFolder.value = settings.pipelinesFolder || '';
 
   const agentPP = document.getElementById('setting-agent-preprompt');
   if (agentPP) agentPP.value = settings.agentPrePrompt ?? '';
@@ -475,6 +477,8 @@ document.getElementById('save-settings-btn').addEventListener('click', () => {
   settings.showThinking          = document.getElementById('setting-thinking').checked;
   settings.pipelineManagerModel  = document.getElementById('setting-pipeline-model')?.value || '';
   settings.pipelineMaxRetries    = parseInt(document.getElementById('setting-pipeline-retries')?.value, 10) || 3;
+  const pipeFolderEl = document.getElementById('setting-pipelines-folder');
+  if (pipeFolderEl) settings.pipelinesFolder = pipeFolderEl.value.trim().replace(/\/+$/, '');
   settings.agentPrePrompt        = document.getElementById('setting-agent-preprompt')?.value ?? '';
   settings.chatPrePrompt         = document.getElementById('setting-chat-preprompt')?.value  ?? '';
   settings.anthropicApiKey       = document.getElementById('setting-anthropic-key')?.value  ?? '';
@@ -3851,10 +3855,21 @@ function bindPipeSettings() {
 // Dynamic pipelines not created from an open Code session default to an isolated
 // subdir under the global workspace root, so ad hoc/Pipelines-tab pipelines can't
 // collide with each other or with whatever the Code editor has open.
+// Same rule as the worker's pipeline_work_root: <pipelines folder>/<name as a folder name>/,
+// where the pipelines folder is Settings > Pipelines, else <code root>/pipelines.
+function pipelineFolderName(name, id) {
+  return (name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || `pipeline-${id}`;
+}
 async function resolveDefaultWorkDir(pipelineId) {
-  const session = await api('GET', '/api/code-session').catch(() => null);
-  const root = session?.root_path || '';
-  return root ? `${root.replace(/\/+$/, '')}/pipelines/${pipelineId}/` : '';
+  let base = (settings.pipelinesFolder || '').replace(/\/+$/, '');
+  if (!base) {
+    const session = await api('GET', '/api/code-session').catch(() => null);
+    const root = (session?.root_path || '').replace(/\/+$/, '');
+    if (!root) return '';
+    base = `${root}/pipelines`;
+  }
+  const p = pipelines.find(x => x.id === pipelineId) || (activePipe?.id === pipelineId ? activePipe : null);
+  return `${base}/${pipelineFolderName(p?.name, pipelineId)}/`;
 }
 
 // The run feedback applies to: the one parked at the gate, else the viewed run,

@@ -185,14 +185,29 @@ def web_fetch_core(url):
            if 'html' in ct else raw.decode('utf-8', errors='replace')
     return text[:50000], None
 
-def pipeline_work_root(pipeline):
-    """The folder a pipeline works in: its own setting, else <code root>/pipelines/<id>/
-    (the default the web app fills in when the pipeline is saved), created on use.
+def pipeline_folder_name(name, pid):
+    """A pipeline's folder name: its name in lower case with dashes (the web app
+    uses the same rule), else pipeline-<id>."""
+    slug = re.sub(r'[^a-z0-9]+', '-', (name or '').lower()).strip('-')[:60].strip('-')
+    return slug or f'pipeline-{pid}'
+
+def pipeline_work_root(pipeline, cfg=None):
+    """The folder a pipeline works in: its own setting, else
+    <pipelines folder>/<pipeline name>/ where the pipelines folder is
+    Settings > Pipelines (`pipelinesFolder`), else <code root>/pipelines. The
+    chosen folder is saved on the pipeline, so renaming it later moves nothing.
     Never the code root itself, which is usually the home folder."""
     if (pipeline.get('work_dir') or '').strip():
         return str(pipeline['work_dir']).strip()
-    root = get_fs_root() / 'pipelines' / str(pipeline['id'])
+    base = Path(((cfg or {}).get('pipelinesFolder') or '').strip() or (get_fs_root() / 'pipelines'))
+    root = base / pipeline_folder_name(pipeline.get('name'), pipeline['id'])
     root.mkdir(parents=True, exist_ok=True)
+    try:
+        with db_session() as db:
+            db.execute("UPDATE pipelines SET work_dir=? WHERE id=? AND COALESCE(work_dir, '')=''",
+                       (str(root), pipeline['id']))
+    except Exception:
+        pass   # still works this run; the next run picks the same folder
     return str(root)
 
 def get_fs_root():
@@ -2086,7 +2101,7 @@ def execute_job(job):
                 log_event(job_id, {'type': 'feedback_triage',
                                    'targets': sorted(fb_targets), 'reused': sorted(fb_skip)})
 
-        work_root  = pipeline_work_root(pipeline)
+        work_root  = pipeline_work_root(pipeline, cfg)
 
         def step_uses_fs(s):
             a = next((x for x in all_agents if x['id'] == s.get('agentId')), None)
@@ -2582,7 +2597,7 @@ def execute_dynamic_job(job, pipeline, all_agents, cfg, router, base_ctx, pm_mod
         return
 
     try:
-        work_root = pipeline_work_root(pipeline)
+        work_root = pipeline_work_root(pipeline, cfg)
         Path(work_root).mkdir(parents=True, exist_ok=True)
         git_ok = git_workspace_ready(work_root)
 

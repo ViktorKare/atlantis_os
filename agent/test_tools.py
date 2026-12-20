@@ -219,18 +219,28 @@ def engine_context_from_models_list():
 
 @case
 def pipelines_get_their_own_folder():
-    import tempfile, os
+    import tempfile, os, contextlib, sqlite3
     from pathlib import Path
     w = _worker()
-    saved = w.get_fs_root
+    saved_root, saved_db = w.get_fs_root, w.db_session
+    mem = sqlite3.connect(':memory:')
+    mem.execute('CREATE TABLE pipelines (id TEXT, work_dir TEXT)')
+    mem.execute("INSERT INTO pipelines VALUES ('42', '')")
+    @contextlib.contextmanager
+    def fake_db():
+        yield mem
     with tempfile.TemporaryDirectory() as d:
-        w.get_fs_root = lambda: Path(d)
+        w.get_fs_root, w.db_session = (lambda: Path(d)), fake_db
         try:
-            root = w.pipeline_work_root({'id': '42', 'work_dir': ''})
-            assert root == os.path.join(d, 'pipelines', '42') and os.path.isdir(root), root
+            root = w.pipeline_work_root({'id': '42', 'name': 'Create CV analysis website!', 'work_dir': ''})
+            assert root == os.path.join(d, 'pipelines', 'create-cv-analysis-website') and os.path.isdir(root), root
+            assert mem.execute("SELECT work_dir FROM pipelines WHERE id='42'").fetchone()[0] == root
+            shared = os.path.join(d, 'library', 'zone', 'pipelines')
+            r2 = w.pipeline_work_root({'id': '7', 'name': '', 'work_dir': None}, {'pipelinesFolder': shared})
+            assert r2 == os.path.join(shared, 'pipeline-7'), r2
             assert w.pipeline_work_root({'id': '42', 'work_dir': '/srv/site '}) == '/srv/site'
         finally:
-            w.get_fs_root = saved
+            w.get_fs_root, w.db_session = saved_root, saved_db
 
 @case
 def new_loop_on_by_default():
