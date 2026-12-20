@@ -272,6 +272,47 @@ def anthropic_message_conversion():
     assert msgs[2]['content'][1]['is_error'] is True
 
 @case
+def cut_off_call_is_not_run():
+    # Ollama with a full context: a half write_file (content, no path) and a 'length' stop.
+    a = Script([call('write_file', {'content': '# Plan\n...'}), ('finish', 'length')],
+               [call('write_file', {'path': 'PLAN.md', 'content': 'part 1'}, 'c2'), ('finish', 'stop')],
+               [('content', 'done')], context=16384)
+    res, ran, events = run(a)
+    assert ran == [('write_file', {'path': 'PLAN.md', 'content': 'part 1'})], ran
+    assert res.text == 'done', res
+    fb = a.sent[1][-1]['content']
+    assert 'length limit' in fb and 'append: true' in fb and '16384' in fb, fb
+    assert any(e['type'] == 'tool_call_rejected' for e in events)
+
+
+@case
+def dropped_call_at_length_limit_retries():
+    # Ollama drops a cut-off call entirely: no text, no call, just a 'length' stop.
+    a = Script([('finish', 'length')], [('content', 'ok')])
+    res, ran, _ = run(a)
+    assert res.text == 'ok' and res.stop_reason == loop.STOP_DONE, res
+    assert 'cut off' in a.sent[1][-1]['content']
+
+
+@case
+def unterminated_arguments_count_as_cut_off():
+    # An OpenAI-style engine passes on JSON that ends mid-string, even without a 'length' stop.
+    a = Script([call('write_file', '{"path": "a.md", "content": "abc'), ('finish', 'stop')],
+               [('content', 'ok')])
+    res, ran, _ = run(a)
+    assert ran == [] and res.text == 'ok', (ran, res)
+    assert loop.args_cut_off('{"a": [1, 2') and not loop.args_cut_off('{"a": x}')
+
+
+@case
+def repeated_cut_offs_stop_without_running():
+    half = [call('write_file', {'path': 'a.md', 'content': 'x'}), ('finish', 'length')]
+    a = Script(half, half, half, [('content', 'never')])
+    res, ran, _ = run(a)
+    assert ran == [] and res.stop_reason == loop.STOP_LENGTH, (ran, res)
+
+
+@case
 def openai_message_conversion():
     import engines
     out = engines.to_openai_messages([

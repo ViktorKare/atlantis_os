@@ -138,6 +138,36 @@ def list_models(engine, timeout=4):
 
 
 _MODELS_CACHE = {'at': 0.0, 'key': None, 'value': None}
+_CONTEXT_CACHE = {}   # (base_url, model) -> (monotonic time, tokens)
+
+
+def _context_of(entry):
+    """The context window in a /models entry: Basalt and others say context_length,
+    vLLM max_model_len, llama.cpp meta.n_ctx. 0 when it says nothing."""
+    meta = entry.get('meta') if isinstance(entry.get('meta'), dict) else {}
+    for v in (entry.get('context_length'), entry.get('max_model_len'), entry.get('max_context'),
+              entry.get('context_window'), meta.get('n_ctx'), meta.get('n_ctx_train')):
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            return v
+    return 0
+
+
+def model_context(engine, model, timeout=4, max_age=300):
+    """Tokens of context the engine gives `model`, from its /models list; 0 when
+    the engine does not say or cannot be reached. Cached for a few minutes."""
+    key = (engine.get('base_url'), model)
+    hit = _CONTEXT_CACHE.get(key)
+    if hit and time.monotonic() - hit[0] < max_age:
+        return hit[1]
+    tokens = 0
+    try:
+        with _request(engine, '/models', timeout=timeout) as r:
+            data = json.load(r)
+        tokens = next((_context_of(m) for m in data.get('data') or [] if m.get('id') == model), 0)
+    except Exception:
+        tokens = 0
+    _CONTEXT_CACHE[key] = (time.monotonic(), tokens)
+    return tokens
 
 
 def all_models(cfg, max_age=20):

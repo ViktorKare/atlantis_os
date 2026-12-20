@@ -49,6 +49,18 @@ def bad_call_feedback(e):
             'and add the rest with edit_file.')
 
 
+MAX_CUT_OFF = 2   # retries after the output hit the length limit mid tool call
+
+
+def cut_off_feedback(context_tokens):
+    room = f' (the context holds {context_tokens} tokens in all)' if context_tokens else ''
+    return ('Your last reply hit the output length limit' + room + ' while you were writing a '
+            'tool call, so the call was cut off and NOT run: nothing was written. Make each call '
+            'smaller. For a long file, call write_file with the first part only (a few hundred '
+            'lines at most), then add each next part with write_file and append: true. Do not '
+            'repeat text you already wrote.')
+
+
 NUDGE_TEXT = ('Please now execute the plan using the available tools. '
               'Call the tools directly — do not describe what you will do.')
 
@@ -464,6 +476,20 @@ def result_text(result, cap):
     return text
 
 
+def args_cut_off(raw):
+    """True when raw arguments are JSON that stops early (the error is at the very end),
+    as when the output ran out mid call; False for whole or otherwise broken JSON."""
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    try:
+        json.loads(raw)
+        return False
+    except ValueError as e:
+        # A string that never closes runs to the end of the input: cut off too.
+        return (str(e).startswith('Unterminated string')
+                or getattr(e, 'pos', 0) >= len(raw.rstrip()) - 1)
+
+
 def parse_args(raw):
     """(dict, None) or (None, error result)."""
     if isinstance(raw, dict):
@@ -505,6 +531,7 @@ def run_agent(adapter, model, messages, tools, exec_tool, *, emit=None, cancel=N
     nudged = not nudge
     used_tools = False
     bad_calls = 0
+    cut_offs = 0
     last_text, all_text, thinking, usage = '', [], [], {}
 
     for step in range(1, max_steps + 1):
@@ -565,6 +592,25 @@ def run_agent(adapter, model, messages, tools, exec_tool, *, emit=None, cancel=N
         if content:
             all_text.append(content)
             last_text = content
+
+        # Cut off at the length limit while writing a tool call: the engine either
+        # dropped the call (Ollama, nothing but a 'length' stop) or passed on a half
+        # one (a missing "path", or JSON ending mid-string). Running a half call could
+        # save a truncated file, so run none of them and ask for smaller calls.
+        if tools and ((finish == 'length' and (calls or not content.strip()))
+                      or any(args_cut_off(c['arguments']) for c in calls)):
+            if cut_offs >= MAX_CUT_OFF:
+                return Result(''.join(all_text), STOP_LENGTH,
+                              'The model kept hitting the output length limit in the middle of a '
+                              f'tool call ({cut_offs + 1} times), so the call was not run.', step, usage)
+            cut_offs += 1
+            emit({'type': 'tool_call_rejected', 'stepIndex': step_idx,
+                  'tool': ', '.join(c['name'] for c in calls) or '(unfinished call)',
+                  'reason': 'output hit the length limit mid tool call; asked for smaller parts'})
+            if content:
+                msgs.append({'role': 'assistant', 'content': content})
+            msgs.append({'role': 'user', 'content': cut_off_feedback(context)})
+            continue
 
         if not calls:
             if finish == 'length':

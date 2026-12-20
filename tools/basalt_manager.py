@@ -302,7 +302,22 @@ def basalt_exe():
     return str(exe)
 
 
+KV_PREFERENCE = ('int8', 'fp8', 'fp16')   # smallest cache first
+
+
+def accepted_kv(message):
+    """The KV cache types a model accepts, from Basalt's error for one it does not
+    ("--kv int8: invalid value; accepted: fp16 (default), fp8"), else []."""
+    m = re.search(r'--kv \S+: invalid value; accepted: ([^\n]+)', message or '')
+    if not m:
+        return []
+    return [re.sub(r'\s*\(.*?\)', '', a).strip() for a in m.group(1).split(',') if a.strip()]
+
+
 def check_fit(file, max_context=65536, kv='int8'):
+    """Basalt's own fit plan for an installed pack. Models differ in the KV cache
+    types they take (Gemma 4 has no int8), so a refused type is swapped for the
+    smallest one the model accepts; the answer says which was used."""
     path = Path(ARGS.models_dir) / file
     if not path.exists():
         raise ValueError(f'{file} is not installed')
@@ -311,10 +326,18 @@ def check_fit(file, max_context=65536, kv='int8'):
     reclaim = []
     if basalt_health().get('loaded') and gpu.get('used_mib'):
         reclaim = ['--plan-reclaim-mib', f"0:{max(0, gpu['used_mib'] - 600)}"]
-    out = subprocess.run([basalt_exe(), '--model', str(path), '--kv', kv, '--max-context', str(max_context),
-                          '--gpu', '0', '--gpu-plan', *reclaim],
-                         capture_output=True, text=True, timeout=180, cwd=ARGS.basalt_dir)
-    line = next((l for l in reversed(out.stdout.splitlines()) if l.startswith('{')), '')
+    for _ in range(2):
+        out = subprocess.run([basalt_exe(), '--model', str(path), '--kv', kv, '--max-context', str(max_context),
+                              '--gpu', '0', '--gpu-plan', *reclaim],
+                             capture_output=True, text=True, timeout=180, cwd=ARGS.basalt_dir)
+        line = next((l for l in reversed(out.stdout.splitlines()) if l.startswith('{')), '')
+        if line:
+            break
+        accepted = accepted_kv(out.stderr + out.stdout)
+        choice = next((k for k in KV_PREFERENCE if k in accepted), accepted[0] if accepted else None)
+        if not choice or choice == kv:
+            break
+        kv = choice
     if not line:
         raise RuntimeError((out.stderr or out.stdout or 'no answer from basalt --gpu-plan').strip()[-500:])
     plan = json.loads(line)
@@ -359,6 +382,13 @@ def activate(file, alias=None, max_context=None):
     template.update(model=str(path).replace('\\', '/'), alias=alias)
     if max_context:
         template['max-context'] = int(max_context)
+    # Ask Basalt's planner first: it picks a KV type this model takes, and a model
+    # that cannot fit at all is refused here instead of failing on its first request.
+    fit = check_fit(file, int(template.get('max-context') or 65536), template.get('kv') or 'int8')
+    if fit.get('verdict') == 'no':
+        raise ValueError(f'{file} does not fit this machine at {template.get("max-context")} tokens of '
+                         f'context: {fit.get("why") or "not enough GPU and RAM"}')
+    template['kv'] = fit['kv']
     models.append(template)
     write_config(cfg, comments)
     restart_basalt()

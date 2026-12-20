@@ -154,6 +154,77 @@ def local_services_blocked():
     assert w.local_service_block('http://127.0.0.1:8123/') is None
     assert w.local_service_block('https://example.com/') is None
 
+@case
+def write_file_appends_in_parts():
+    import tempfile, os
+    w = _worker()
+    with tempfile.TemporaryDirectory() as d:
+        args, bad = reg.validate_args('write_file', {'path': 'PLAN.md', 'content': 'part 2', 'append': 'true'})
+        assert bad is None and args['append'] is True, bad
+        assert w.exec_tool('write_file', {'path': 'PLAN.md', 'content': 'part 1\n'}, work_root=d)['ok']
+        r = w.exec_tool('write_file', args, work_root=d)
+        assert r.get('appended') and open(os.path.join(d, 'PLAN.md')).read() == 'part 1\npart 2', r
+        w.exec_tool('write_file', {'path': 'PLAN.md', 'content': 'new'}, work_root=d)
+        assert open(os.path.join(d, 'PLAN.md')).read() == 'new'
+
+@case
+def reviewer_sees_changed_files():
+    import tempfile, os, time
+    w = _worker()
+    with tempfile.TemporaryDirectory() as d:
+        open(os.path.join(d, 'old.txt'), 'w').write('keep')
+        open(os.path.join(d, 'gone.txt'), 'w').write('x')
+        os.makedirs(os.path.join(d, 'node_modules'))
+        before = w.workspace_files(d)
+        assert w.changed_files_report(before, d) == ''
+        time.sleep(0.01)
+        open(os.path.join(d, 'index.html'), 'w').write('<h1>CV analysis</h1>\n' * 400)
+        open(os.path.join(d, 'node_modules', 'lib.js'), 'w').write('skip me')
+        open(os.path.join(d, 'logo.png'), 'wb').write(b'\x89PNG\0\0')
+        os.remove(os.path.join(d, 'gone.txt'))
+        rep = w.changed_files_report(before, d, cap=2000)
+        assert '--- index.html (8400 bytes, new)' in rep and '<h1>CV analysis</h1>' in rep, rep[:300]
+        assert '[... file continues]' in rep and 'logo.png' in rep and 'binary' in rep
+        assert 'Deleted: gone.txt' in rep and 'node_modules' not in rep and 'old.txt' not in rep
+        assert w.changed_files_report(None, d) == ''
+
+@case
+def big_workspace_reports_tool_writes():
+    import tempfile, os
+    w = _worker()
+    with tempfile.TemporaryDirectory() as d:
+        for i in range(30):
+            open(os.path.join(d, f'f{i}.txt'), 'w').write('x')
+        saved = w.workspace_files
+        w.workspace_files = lambda root, limit=5000: saved(root, limit=10)   # "too big to scan"
+        try:
+            assert w.workspace_files(d) is None
+            t0 = __import__('time').time()
+            w.exec_tool('write_file', {'path': 'plans/PLAN.md', 'content': '# Plan'}, work_root=d)
+            rep = w.changed_files_report(None, d, since=t0)
+            assert '--- plans/PLAN.md (6 bytes, written)' in rep and '# Plan' in rep, rep
+            assert not w.git_workspace_ready(d) and not os.path.exists(os.path.join(d, '.git'))
+        finally:
+            w.workspace_files = saved
+        assert not w.git_workspace_ready(os.path.expanduser('~'))
+
+@case
+def engine_context_from_models_list():
+    import engines
+    assert engines._context_of({'id': 'qwen4', 'context_length': 65536, 'meta': {'n_ctx': 65536}}) == 65536
+    assert engines._context_of({'id': 'm', 'max_model_len': 32768}) == 32768
+    assert engines._context_of({'id': 'm', 'meta': {'n_ctx_train': 8192}}) == 8192
+    assert engines._context_of({'id': 'm', 'context_length': True}) == 0
+    assert engines.model_context({'base_url': 'http://127.0.0.1:9/v1', 'name': 'Down'}, 'm', timeout=1) == 0
+
+@case
+def new_loop_on_by_default():
+    w = _worker()
+    assert all(w.new_loop_enabled({}, s) for s in w.NEW_LOOP_SURFACES)
+    assert not w.new_loop_enabled({'newAgentLoop': []}, 'pipeline')
+    assert w.new_loop_enabled({'newAgentLoop': ['chat']}, 'chat')
+    assert not w.new_loop_enabled({'newAgentLoop': ['chat']}, 'pipeline')
+
 def main():
     failed = 0
     for name, fn in CASES:

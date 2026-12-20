@@ -366,7 +366,8 @@ function initSettingsForm() {
   const oaiKey = document.getElementById('setting-openai-key');
   if (oaiKey) oaiKey.value = settings.openaiApiKey || '';
   renderEngineRows(settings.engines || []);
-  const loopOn = Array.isArray(settings.newAgentLoop) ? settings.newAgentLoop : [];
+  // Unset means the default: the new loop everywhere.
+  const loopOn = Array.isArray(settings.newAgentLoop) ? settings.newAgentLoop : AGENT_LOOP_SURFACES;
   for (const surface of AGENT_LOOP_SURFACES) {
     const box = document.getElementById(`setting-loop-${surface}`);
     if (box) box.checked = loopOn.includes(surface);
@@ -4584,6 +4585,11 @@ function handlePipeEvent(evt) {
       appendThinkEntry('think-entry think-tool', `🔧 ${escHtml(evt.tool)} → ${escHtml(JSON.stringify(evt.result).slice(0, 80))}`);
       break;
     }
+    case 'step_files': {
+      const files = evt.files || [];
+      appendThinkEntry('think-entry think-pm', `◈ PM reads ${files.length} file${files.length === 1 ? '' : 's'} the step wrote: ${escHtml(files.slice(0, 6).join(', '))}${files.length > 6 ? '…' : ''}`);
+      break;
+    }
     case 'pm_start': {
       setNodeStatus(evt.stepIndex, 'reviewing');
       appendThinkEntry('think-entry think-pm', '◈ PM reviewing…');
@@ -5461,6 +5467,13 @@ function dbgAppendEvent(ev) {
       dbgChunkEls[ev.stepIndex] = null;
       dbgThinkStreamEl = null;
       dbgThinkAppend('dbg-think-meta dbg-think-tool', `🔧 ${escHtml(ev.tool)} → ${escHtml(JSON.stringify(ev.result).slice(0, 80))}`);
+      break;
+    }
+    case 'step_files': {
+      const el = document.createElement('div');
+      el.className = 'dbg-ev-info';
+      el.textContent = `◈ PM reads the files step ${(ev.stepIndex ?? 0) + 1} wrote: ${(ev.files || []).join(', ')}`;
+      logBody.appendChild(el);
       break;
     }
     case 'pm_start': {

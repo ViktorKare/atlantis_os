@@ -4,7 +4,7 @@ Atlantis OS — Job Worker Daemon
 Run alongside server.py: python3 worker.py
 Polls the jobs table and executes pipeline runs in the background.
 """
-import json, os, re, shutil, sqlite3, time, datetime, difflib, hashlib, urllib.request, urllib.parse, urllib.error, signal, subprocess, sys, contextlib
+import json, os, re, shutil, sqlite3, time, datetime, difflib, hashlib, urllib.request, urllib.parse, urllib.error, signal, subprocess, sys, contextlib, collections
 from pathlib import Path
 
 BASE_DIR = Path(__file__).parent          # agent/
@@ -208,8 +208,19 @@ def git_workspace_ready(work_root):
     """True when the workspace is safe to snapshot: it is its own repo root.
     Inits a fresh repo when there is none; refuses a repo whose toplevel is a
     parent of the workspace (snapshots would land in that outer repo)."""
+    # Never version a home folder or a filesystem root (a pipeline with no folder of
+    # its own works in the home folder): `git add -A` there takes in every file,
+    # keys and caches included, and runs into its timeout.
+    try:
+        real = Path(work_root).resolve()
+        if real == Path.home().resolve() or real == Path(real.anchor):
+            return False
+    except Exception:
+        return False
     top = git_run(work_root, 'rev-parse', '--show-toplevel')
     if top is None:
+        if workspace_files(work_root) is None:
+            return False   # too big to snapshot on every step
         return git_run(work_root, 'init') is not None
     try:
         return Path(top.strip()).resolve() == Path(work_root).resolve()
@@ -232,6 +243,93 @@ def git_churn_stat(work_root, cap=2000):
     git_run(work_root, 'add', '-A')
     stat = git_run(work_root, 'diff', '--cached', '--stat')
     return (stat or '').strip()[:cap]
+
+# Files the file tools wrote, newest last: (time, absolute path). The reviewer's
+# file report uses it where the workspace is too big to scan.
+_RECENT_WRITES = collections.deque(maxlen=2000)
+
+def record_write(raw_path, resolved, work_root):
+    """Note a file the file tools wrote, by the path as asked for when it lies in the
+    workspace (a workspace reached through a symlink resolves elsewhere)."""
+    root = str(work_root) if work_root else str(get_fs_root())
+    raw = str(raw_path).strip()
+    lexical = os.path.normpath(raw if os.path.isabs(raw) else os.path.join(root, raw))
+    _RECENT_WRITES.append((time.time(), lexical if _under_workspace(lexical, root) else str(resolved)))
+
+def written_since(t0, work_root):
+    """Files under work_root that write_file or edit_file wrote at or after t0."""
+    out = []
+    for t, path in list(_RECENT_WRITES):
+        if t >= t0 and _under_workspace(path, work_root) and path not in out:
+            out.append(path)
+    return out
+
+_SNAPSHOT_SKIP_DIRS = {'.git', 'node_modules', '__pycache__', '.venv', 'venv', '.cache', 'dist', 'build'}
+
+def workspace_files(work_root, limit=5000):
+    """{relative path: (mtime_ns, size)} for the files in the workspace, skipping
+    hidden folders and tool folders such as node_modules. None when there are more
+    than `limit` files: a partial list would report files as new or deleted wrongly."""
+    found = {}
+    root = str(work_root)
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in _SNAPSHOT_SKIP_DIRS and not d.startswith('.')]
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                found[os.path.relpath(full, root)] = (st.st_mtime_ns, st.st_size)
+                if len(found) > limit:
+                    return None
+    except OSError:
+        pass
+    return found
+
+def changed_files_report(before, work_root, cap=4000, max_files=12, since=None):
+    """What a step did to the workspace, for its reviewer: each file it created or
+    changed (path, size, first lines) and each it deleted. '' when nothing changed.
+    `before` is workspace_files() from before the step (None when it was too big to
+    scan); `since` adds the files the file tools wrote from that time on."""
+    kinds, deleted = {}, []
+    after = workspace_files(work_root) if before is not None else None
+    if before is not None and after is not None:
+        for rel, sig in after.items():
+            if before.get(rel) != sig:
+                kinds[rel] = 'new' if rel not in before else 'changed'
+        deleted = sorted(p for p in before if p not in after)
+    if since is not None:
+        for path in written_since(since, work_root):
+            kinds.setdefault(os.path.relpath(path, str(work_root)), 'written')
+    changed = sorted(kinds)
+    if not changed and not deleted:
+        return ''
+    shown = changed[:max_files]
+    per_file = max(300, min(3000, cap // max(1, len(shown))))
+    parts = []
+    for rel in shown:
+        kind = kinds[rel]
+        size = '?'
+        try:
+            size = (Path(work_root) / rel).stat().st_size
+            raw = (Path(work_root) / rel).read_bytes()[:per_file + 1]
+        except OSError:
+            parts.append(f'--- {rel} ({size} bytes, {kind}; could not be read)')
+            continue
+        if b'\0' in raw:
+            parts.append(f'--- {rel} ({size} bytes, {kind}, binary)')
+            continue
+        text = raw[:per_file].decode('utf-8', errors='replace')
+        more = '\n[... file continues]' if size > per_file else ''
+        parts.append(f'--- {rel} ({size} bytes, {kind})\n{text}{more}')
+    if len(changed) > len(shown):
+        parts.append(f'... and {len(changed) - len(shown)} more changed files: '
+                     + ', '.join(changed[len(shown):len(shown) + 30]))
+    if deleted:
+        parts.append('Deleted: ' + ', '.join(deleted[:30]))
+    return '\n'.join(parts)
 
 def _under_workspace(candidate, work_root):
     """True when candidate is work_root itself or a descendant of it. Containment is
@@ -615,7 +713,13 @@ def exec_tool(name, args, allowed=None, work_root=None, cancel=None):
             if _db_write_guard(p):
                 return {'error': 'Writing to the system database file is not allowed'}
             p.parent.mkdir(parents=True, exist_ok=True)
+            if args.get('append') is True:
+                with open(p, 'a') as f:
+                    f.write(args.get('content', ''))
+                record_write(args.get('path', ''), p, work_root)
+                return {'ok': True, 'path': str(p), 'appended': True, 'size': p.stat().st_size}
             p.write_text(args.get('content', ''))
+            record_write(args.get('path', ''), p, work_root)
             return {'ok': True, 'path': str(p)}
         elif name == 'edit_file':
             p = pipe_path_safe(args.get('path', ''), work_root)
@@ -644,6 +748,7 @@ def exec_tool(name, args, allowed=None, work_root=None, cancel=None):
                     return result
                 note = 'anchors did not match; merged via apply model'
             p.write_text(new_text)
+            record_write(args.get('path', ''), p, work_root)
             result = {'ok': True, 'path': str(p)}
             if note:
                 result['note'] = note
@@ -837,8 +942,11 @@ NEW_LOOP_SURFACES = ('chat', 'brain', 'editor', 'pipeline')
 
 def new_loop_enabled(cfg, surface):
     """Settings > Agent loop: the surfaces that use loop.py instead of the
-    classic per-engine loops. Off everywhere unless switched on."""
-    on = (cfg or {}).get('newAgentLoop') or []
+    classic per-engine loops. On everywhere until the setting is saved; a saved
+    list (even an empty one) names the surfaces that use it."""
+    on = (cfg or {}).get('newAgentLoop')
+    if on is None:
+        return surface in NEW_LOOP_SURFACES
     return surface in on if isinstance(on, list) else False
 
 class _BatchedEmit:
@@ -859,7 +967,10 @@ class _BatchedEmit:
 
 def adapter_for(provider, cred, num_ctx=0, cfg=None, model=''):
     if provider == 'engine':
-        return agent_loop.OpenAIAdapter(cred, context_tokens=int((cfg or {}).get('engineContextTokens') or 0))
+        # The engine's own figure (Basalt lists context_length per model), so the loop
+        # shortens old tool results before the context fills; a setting overrides it.
+        ctx = int((cfg or {}).get('engineContextTokens') or 0) or engines.model_context(cred, model)
+        return agent_loop.OpenAIAdapter(cred, context_tokens=ctx)
     if provider == 'anthropic':
         return agent_loop.AnthropicAdapter(cred)
     return agent_loop.OllamaAdapter(cred, num_ctx=num_ctx)
@@ -2176,6 +2287,11 @@ def execute_job(job):
                     messages.append({'role': 'system', 'content': '\n\n'.join(sys_parts)})
                 messages.append({'role': 'user', 'content': '\n'.join(user_parts)})
 
+                # What the step does to the workspace, so the reviewer judges the files
+                # and not only the reply (a short "wrote index.html" reply is fine).
+                step_writes = bool(agent_tools_cfg.get('files') or agent_tools_cfg.get('shell'))
+                files_before = workspace_files(work_root) if step_writes else None
+                step_t0 = time.time()
                 output, err = run_llm(step['modelTier'], messages, agent_tools, step_idx,
                                       agent_ctx=(agent or {}).get('context_len') or 0)
 
@@ -2203,6 +2319,22 @@ def execute_job(job):
 
                 # PM review
                 log_event(job_id, {'type': 'pm_start', 'stepIndex': step_idx})
+                _files_report = (changed_files_report(files_before, work_root, cap=max(pm_cap, 6000),
+                                                       since=step_t0) if step_writes else '')
+                if _files_report:
+                    log_event(job_id, {'type': 'step_files', 'stepIndex': step_idx,
+                                       'files': [l[4:].split(' (')[0] for l in _files_report.splitlines()
+                                                 if l.startswith('--- ')]})
+                _files_line = (
+                    f'Files this step created or changed in the workspace (their real contents, '
+                    f'shortened; not the agent\'s description):\n{_files_report}\n\n'
+                    f'Judge the work by these files together with the reply. A short reply that '
+                    f'points to complete files is fine; do not fail a step for not repeating file '
+                    f'contents in its reply.\n\n'
+                    if _files_report else
+                    ('This step changed no files in the workspace.\n\n'
+                     if files_before is not None else '')   # unknown when it was too big to scan
+                )
                 qc_list = '\n'.join(f'  - {c}' for c in step['qualityCriteria']) or '  (none specified — use your judgement)'
                 _total  = len(steps)
                 _next   = steps[i + 1] if i + 1 < _total else None
@@ -2292,6 +2424,7 @@ def execute_job(job):
                     f'{_churn_line}'
                     f'{_loop_line}'
                     f'Agent output:\n{output[:pm_cap]}{"..." if len(output) > pm_cap else ""}\n\n'
+                    f'{_files_line}'
                     f'Quality criteria:\n{qc_list}\n\n'
                     f'INSTRUCTIONS: Be strict. Reject anything vague, incomplete, off-task, or that '
                     f'would leave the next step without the information it needs. '

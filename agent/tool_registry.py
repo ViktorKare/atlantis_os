@@ -35,8 +35,11 @@ TOOLS = {t['name']: t for t in [
        {'path': {'type': 'string'}}, ['path']),
     _t('write_file', 'files',
        'Write content to a file, creating it if needed. Overwrites the whole file; prefer '
-       'edit_file for small changes.',
-       {'path': {'type': 'string'}, 'content': {'type': 'string'}}, ['path', 'content']),
+       'edit_file for small changes. For a long file, write it in parts: the first part '
+       'normally, then each next part with append: true.',
+       {'path': {'type': 'string'}, 'content': {'type': 'string'},
+        'append': {'type': 'boolean', 'description': 'Add content to the end of the file '
+                   'instead of replacing it.'}}, ['path', 'content']),
     _t('edit_file', 'files', 'Edit a file. ' + EDIT_REGION_HELP,
        {'path': {'type': 'string'}, 'edit': {'type': 'string'}, 'instructions': INTENT},
        ['path', 'edit']),

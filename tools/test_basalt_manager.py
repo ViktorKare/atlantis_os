@@ -28,7 +28,25 @@ def setup_dirs():
     (d / 'models' / 'Gemma-4-12B-it-F8.basalt').write_bytes(b'y')
     bm.ARGS = SimpleNamespace(config=str(cfg), models_dir=str(d / 'models'), basalt_dir=str(d),
                               basalt_url='http://127.0.0.1:9', restart_task='', restart_command='true')
+    bm.gpu_info = lambda: {}
+    bm.subprocess = SimpleNamespace(run=fake_run)
     return d
+
+
+PLANS = []
+def fake_run(cmd, **kw):
+    """basalt --gpu-plan as the real one answers: Gemma refuses an int8 KV cache;
+    a model named Huge never fits. Anything else (the restart command) succeeds."""
+    if isinstance(cmd, list) and '--gpu-plan' in cmd:
+        model, kv = cmd[cmd.index('--model') + 1], cmd[cmd.index('--kv') + 1]
+        PLANS.append((Path(model).name, kv))
+        if 'Gemma' in model and kv == 'int8':
+            return SimpleNamespace(returncode=2, stdout='', stderr=(
+                'basalt gemma4: error: --kv int8: invalid value; accepted: fp16 (default), fp8'))
+        verdict = 'no' if 'Huge' in model else 'ram'
+        return SimpleNamespace(returncode=0, stderr='', stdout='loading\n' + json.dumps(
+            {'memory': {'verdict': verdict, 'why': 'test', 'largest_context': 65536}}))
+    return SimpleNamespace(returncode=0, stdout='', stderr='')
 
 
 @case
@@ -66,7 +84,8 @@ def activate_adds_entry_like_the_first():
     res = bm.activate('Gemma-4-12B-it-F8.basalt')
     assert res == {'alias': 'gemma-4-12b', 'changed': True}, res
     models = bm.read_config()[0]['models']
-    assert len(models) == 2 and models[1]['kv'] == 'int8' and models[1]['max-context'] == 65536
+    # Gemma takes no int8 KV cache: the planner's answer picks fp8 instead.
+    assert len(models) == 2 and models[1]['kv'] == 'fp8' and models[1]['max-context'] == 65536, models[1]
     assert models[1]['model'].endswith('/Gemma-4-12B-it-F8.basalt')
     assert bm.activate('Gemma-4-12B-it-F8.basalt')['changed'] is False
 
@@ -120,6 +139,29 @@ def fit_guess_rules():
     assert bm.fit_guess(14.4e9, dense, gpu, ram)[0] == 'likely'
     assert bm.fit_guess(21.1e9, dense, gpu, ram)[0] == 'too_big'
     assert bm.fit_guess(1e9, dense, None, ram)[0] == 'unknown'
+
+
+@case
+def fit_swaps_a_refused_kv_type():
+    setup_dirs()
+    PLANS.clear()
+    res = bm.check_fit('Gemma-4-12B-it-F8.basalt')
+    assert res['kv'] == 'fp8' and res['verdict'] == 'ram', res
+    assert PLANS == [('Gemma-4-12B-it-F8.basalt', 'int8'), ('Gemma-4-12B-it-F8.basalt', 'fp8')], PLANS
+    assert bm.check_fit('Qwen4-35B-A3B-NVFP4.basalt')['kv'] == 'int8'
+    assert bm.accepted_kv('--kv int8: invalid value; accepted: fp16 (default), fp8') == ['fp16', 'fp8']
+
+
+@case
+def activate_refuses_a_model_that_cannot_fit():
+    d = setup_dirs()
+    (d / 'models' / 'Huge-400B-NVFP4.basalt').write_bytes(b'z')
+    try:
+        bm.activate('Huge-400B-NVFP4.basalt')
+        raise AssertionError('activated a model that does not fit')
+    except ValueError as e:
+        assert 'does not fit' in str(e), e
+    assert len(bm.read_config()[0]['models']) == 1
 
 
 def main():
