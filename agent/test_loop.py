@@ -312,6 +312,65 @@ def repeated_cut_offs_stop_without_running():
     assert ran == [] and res.stop_reason == loop.STOP_LENGTH, (ran, res)
 
 
+def _history(n_turns, file_chars=4000, result_chars=4000):
+    msgs = [{'role': 'system', 'content': 'You are the Developer.'}, {'role': 'user', 'content': 'Build the site.'}]
+    for i in range(n_turns):
+        msgs.append({'role': 'assistant', 'content': f'Writing part {i}.', 'tool_calls': [
+            {'id': f't{i}', 'function': {'name': 'write_file',
+                                         'arguments': {'path': f'js/part{i}.js', 'content': 'x' * file_chars}}}]})
+        msgs.append({'role': 'tool', 'tool_call_id': f't{i}', 'tool_name': 'write_file', 'content': 'r' * result_chars})
+    return msgs
+
+
+@case
+def compaction_shortens_old_call_arguments():
+    msgs = _history(6)
+    done = loop.fit_context(msgs, 4500)
+    assert done.get('results') and done.get('turns') and 'dropped' not in done, done
+    assert loop.estimate_tokens(msgs) <= 4500
+    assert msgs[2]['tool_calls'][0]['function']['arguments']['content'].startswith('[sent earlier')
+    assert msgs[2]['tool_calls'][0]['function']['arguments']['path'] == 'js/part0.js'
+    assert msgs[-2]['tool_calls'][0]['function']['arguments']['content'] == 'x' * 4000   # recent stay whole
+
+
+@case
+def compaction_drops_oldest_turns_with_a_note():
+    msgs = _history(30, file_chars=200, result_chars=150)
+    done = loop.fit_context(msgs, 1500)
+    assert done.get('dropped'), done
+    assert [m['role'] for m in msgs[:3]] == ['system', 'user', 'user'], [m['role'] for m in msgs[:4]]
+    note = msgs[2]['content']
+    assert 'Context compacted' in note and 'write_file x' in note and 'js/part0.js' in note, note
+    assert msgs[3]['role'] == 'assistant'   # a tool result never loses its call
+    ids = {c['id'] for m in msgs if m.get('tool_calls') for c in m['tool_calls']}
+    assert all(m['tool_call_id'] in ids for m in msgs if m['role'] == 'tool')
+    assert msgs[-1]['tool_call_id'] == 't29'
+
+
+@case
+def engine_overflow_compacts_and_retries():
+    err = loop.EngineError(400, 'Basalt HTTP 400: request exceeds the context window: prompt (65716 tokens) '
+                                'leaves no room to answer in the context (65536)')
+    assert loop.context_overflow(err.args[-1]) == 65716
+    assert loop.context_overflow('HTTP 500: out of memory') == 0
+    a = Script([('raise', err)], [('content', 'done')], context=8000)
+    res, ran, events = run(a)
+    assert res.text == 'done' and res.stop_reason == loop.STOP_DONE, res
+    assert any(e['type'] == 'context_trimmed' and e.get('overflow') for e in events)
+
+
+@case
+def measured_tokens_tighten_the_estimate():
+    # The engine counts 2x the estimate: the next call must be compacted to fit.
+    big = 'y' * 12000
+    a = Script([call('read_file', {'path': 'a'}), ('usage', {'prompt_tokens': 3000})],
+               [call('read_file', {'path': 'b'}, 'c2')], [call('read_file', {'path': 'c'}, 'c3')],
+               [('content', 'ok')], context=6000)
+    res, ran, events = run(a, tool_result={'content': big})
+    assert res.text == 'ok', res
+    assert any(e['type'] == 'context_trimmed' for e in events), [e['type'] for e in events]
+
+
 @case
 def openai_message_conversion():
     import engines

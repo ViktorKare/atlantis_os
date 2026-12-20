@@ -49,6 +49,20 @@ def bad_call_feedback(e):
             'and add the rest with edit_file.')
 
 
+MAX_OVERFLOWS = 3   # retries after the engine refuses a request as too big for its context
+_OVERFLOW_RE = re.compile(r'(exceed|too long|too large|maximum context|context (window|length))', re.I)
+
+
+def context_overflow(message):
+    """For an engine error saying the prompt does not fit its context: the prompt's
+    token count when the message gives one, else 1. 0 for any other error."""
+    msg = message or ''
+    if not (_OVERFLOW_RE.search(msg) and re.search(r'context', msg, re.I)):
+        return 0
+    m = re.search(r'prompt \((\d+) tokens\)|(\d+) tokens? (?:in|of) (?:the )?(?:prompt|messages)', msg)
+    return int(m.group(1) or m.group(2)) if m else 1
+
+
 MAX_CUT_OFF = 2   # retries after the output hit the length limit mid tool call
 
 
@@ -431,34 +445,114 @@ class AnthropicAdapter:
 
 # ── Context window ────────────────────────────────────────────────────────────
 
-def estimate_tokens(messages):
+def estimate_tokens(messages, scale=1.0):
     """Rough count (about 4 characters per token), enough to act before the
-    engine silently drops the start of the conversation."""
+    engine silently drops the start of the conversation. `scale` corrects it with
+    what the engine really counted on earlier calls (code runs nearer 3 per token)."""
     chars = 0
     for m in messages:
         chars += len(m.get('content') or '') + 8
         if m.get('tool_calls'):
             chars += len(json.dumps(m['tool_calls']))
-    return chars // 4
+    return int(chars / 4 * scale)
 
 
-def fit_context(messages, budget_tokens, keep_recent=2):
-    """Shorten old tool results, oldest first, until the estimate fits.
-    The last `keep_recent` tool results stay whole. Returns how many were cut."""
-    if not budget_tokens or estimate_tokens(messages) <= budget_tokens:
-        return 0
+def _shorten_call_args(args, keep=300):
+    """Tool-call arguments with long string values (file contents, edits, scripts)
+    replaced by a note: the call already ran, so the model needs only its shape."""
+    if not isinstance(args, dict):
+        return args, False
+    out, changed = {}, False
+    for k, v in args.items():
+        if isinstance(v, str) and len(v) > keep and not v.startswith('[sent earlier'):
+            out[k] = f'[sent earlier: {len(v)} characters, removed to fit the context window]'
+            changed = True
+        else:
+            out[k] = v
+    return out, changed
+
+
+def _compaction_note(removed):
+    """A user message standing in for removed turns: which tools ran, which files
+    were written, so the model knows what it already did."""
+    tools, files = {}, []
+    for m in removed:
+        for c in m.get('tool_calls') or []:
+            fn = c.get('function') or {}
+            name = fn.get('name', '?')
+            tools[name] = tools.get(name, 0) + 1
+            args = fn.get('arguments') if isinstance(fn.get('arguments'), dict) else {}
+            if name in ('write_file', 'edit_file') and args.get('path') and args['path'] not in files:
+                files.append(args['path'])
+    did = ', '.join(f'{n} x{k}' for n, k in sorted(tools.items(), key=lambda x: -x[1])) or 'no tools'
+    note = (f'[Context compacted: {len(removed)} earlier messages were removed to fit the context '
+            f'window. Tool calls in them: {did}.')
+    if files:
+        note += ' Files written or edited: ' + ', '.join(files[:40]) + ('...' if len(files) > 40 else '') + '.'
+    return note + ' Your task above still stands. Read any file again if you need its current content.]'
+
+
+def fit_context(messages, budget_tokens, keep_recent=2, scale=1.0):
+    """Compact the conversation in place until the estimate fits the budget, in
+    stages: (1) shorten old tool results, oldest first; (2) shorten the arguments
+    and long text of old assistant turns; (3) drop the oldest turns, keeping the
+    opening messages and the last few, with a note of what they did. The last
+    `keep_recent` tool results and turns stay whole. Returns a dict of what was
+    done ({} when nothing was needed)."""
+    def over():
+        return estimate_tokens(messages, scale) > budget_tokens
+    if not budget_tokens or not over():
+        return {}
+    done = {}
+    # (1) old tool results
     tool_idx = [i for i, m in enumerate(messages) if m.get('role') == 'tool']
-    cut = 0
-    for i in tool_idx[:-keep_recent] if keep_recent else tool_idx:
+    for i in (tool_idx[:-keep_recent] if keep_recent else tool_idx):
         content = messages[i].get('content') or ''
         if len(content) > 200 and not content.startswith('[earlier result'):
             messages[i] = {**messages[i], 'content':
                            f'[earlier result of {messages[i].get("tool_name", "a tool")} removed to fit '
                            f'the context window ({len(content)} characters); call the tool again if needed]'}
-            cut += 1
-            if estimate_tokens(messages) <= budget_tokens:
-                break
-    return cut
+            done['results'] = done.get('results', 0) + 1
+            if not over():
+                return done
+    # (2) old assistant turns: call arguments and long text
+    asst_idx = [i for i, m in enumerate(messages) if m.get('role') == 'assistant']
+    for i in asst_idx[:-keep_recent] if keep_recent else asst_idx:
+        m = messages[i]
+        changed = False
+        calls = []
+        for c in m.get('tool_calls') or []:
+            fn = c.get('function') or {}
+            args, ch = _shorten_call_args(fn.get('arguments'))
+            changed |= ch
+            calls.append({**c, 'function': {**fn, 'arguments': args}})
+        content = m.get('content') or ''
+        if len(content) > 1500:
+            content = content[:600] + f'\n[... {len(content) - 600} more characters removed to fit the context window]'
+            changed = True
+        if changed:
+            messages[i] = {**m, 'content': content, **({'tool_calls': calls} if calls else {})}
+            done['turns'] = done.get('turns', 0) + 1
+            if not over():
+                return done
+    # (3) drop the oldest turns: keep the leading system/user messages and the
+    # last `keep_recent` turns, cutting only where an assistant turn starts so
+    # every tool result keeps its call. Drop as little as fits.
+    head = 0
+    while head < len(messages) and messages[head].get('role') in ('system', 'user'):
+        head += 1
+    starts = [i for i in range(head, len(messages)) if messages[i].get('role') == 'assistant']
+    last = starts[-max(1, keep_recent)] if len(starts) > max(1, keep_recent) else None
+    if last is None:
+        return done
+    for cut in [i for i in starts if head < i <= last]:
+        trial = (messages[:head] + [{'role': 'user', 'content': _compaction_note(messages[head:cut])}]
+                 + messages[cut:])
+        if estimate_tokens(trial, scale) <= budget_tokens or cut == last:
+            done['dropped'] = cut - head
+            messages[:] = trial
+            break
+    return done
 
 
 def result_cap(context_tokens):
@@ -534,10 +628,13 @@ def run_agent(adapter, model, messages, tools, exec_tool, *, emit=None, cancel=N
     cut_offs = 0
     last_text, all_text, thinking, usage = '', [], [], {}
 
+    scale = 1.0          # estimate_tokens correction, learnt from the engine's own counts
+    overflows = 0        # requests the engine refused as too big for its context
     for step in range(1, max_steps + 1):
-        trimmed = fit_context(msgs, budget)
+        trimmed = fit_context(msgs, budget, scale=scale)
         if trimmed:
-            emit({'type': 'context_trimmed', 'stepIndex': step_idx, 'results': trimmed})
+            emit({'type': 'context_trimmed', 'stepIndex': step_idx, **trimmed})
+        sent_estimate = estimate_tokens(msgs)
         text, calls, finish = [], [], 'stop'
         pending = []
 
@@ -582,11 +679,23 @@ def run_agent(adapter, model, messages, tools, exec_tool, *, emit=None, cancel=N
             continue
         except EngineError as e:
             flush()
+            # Too big for the engine's context after all: count more tightly,
+            # compact again and retry, a few times at most.
+            if budget and context_overflow(e.args[-1]) and overflows < MAX_OVERFLOWS:
+                overflows += 1
+                scale = max(scale * 1.3, (context_overflow(e.args[-1]) or 0) / max(1, sent_estimate) * 1.05)
+                emit({'type': 'context_trimmed', 'stepIndex': step_idx, 'overflow': True})
+                continue
             return Result(''.join(all_text), STOP_ERROR, e.args[-1], step, usage)
         except Exception as e:
             flush()
             return Result(''.join(all_text), STOP_ERROR, f'{adapter.name}: {e}', step, usage)
         flush()
+        # Learn how far off the estimate runs for this model (only ever upwards:
+        # engines with a prompt cache may count only the new part).
+        real = (usage or {}).get('prompt_tokens')
+        if isinstance(real, int) and sent_estimate > 1000 and real > sent_estimate * scale:
+            scale = min(3.0, real / sent_estimate)
 
         content = ''.join(text)
         if content:

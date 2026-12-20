@@ -4600,6 +4600,15 @@ function handlePipeEvent(evt) {
       appendThinkEntry('think-entry think-tool', `🔧 ${escHtml(evt.tool)} → ${escHtml(JSON.stringify(evt.result).slice(0, 80))}`);
       break;
     }
+    case 'context_trimmed': {
+      const parts = [];
+      if (evt.results) parts.push(`${evt.results} old tool result${evt.results === 1 ? '' : 's'} shortened`);
+      if (evt.turns) parts.push(`${evt.turns} old call${evt.turns === 1 ? '' : 's'} shortened`);
+      if (evt.dropped) parts.push(`${evt.dropped} oldest messages replaced by a summary`);
+      if (evt.overflow) parts.push('the engine said it was too big, compacting harder');
+      appendThinkEntry('think-entry think-loop', `⊘ Context compacted (step ${(evt.stepIndex ?? 0) + 1}): ${escHtml(parts.join(', ') || 'trimmed')}`);
+      break;
+    }
     case 'step_files': {
       const files = evt.files || [];
       appendThinkEntry('think-entry think-pm', `◈ PM reads ${files.length} file${files.length === 1 ? '' : 's'} the step wrote: ${escHtml(files.slice(0, 6).join(', '))}${files.length > 6 ? '…' : ''}`);
