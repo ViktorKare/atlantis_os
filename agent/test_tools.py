@@ -218,6 +218,21 @@ def engine_context_from_models_list():
     assert engines.model_context({'base_url': 'http://127.0.0.1:9/v1', 'name': 'Down'}, 'm', timeout=1) == 0
 
 @case
+def pipelines_get_their_own_folder():
+    import tempfile, os
+    from pathlib import Path
+    w = _worker()
+    saved = w.get_fs_root
+    with tempfile.TemporaryDirectory() as d:
+        w.get_fs_root = lambda: Path(d)
+        try:
+            root = w.pipeline_work_root({'id': '42', 'work_dir': ''})
+            assert root == os.path.join(d, 'pipelines', '42') and os.path.isdir(root), root
+            assert w.pipeline_work_root({'id': '42', 'work_dir': '/srv/site '}) == '/srv/site'
+        finally:
+            w.get_fs_root = saved
+
+@case
 def new_loop_on_by_default():
     w = _worker()
     assert all(w.new_loop_enabled({}, s) for s in w.NEW_LOOP_SURFACES)

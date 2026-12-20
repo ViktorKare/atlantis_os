@@ -185,6 +185,16 @@ def web_fetch_core(url):
            if 'html' in ct else raw.decode('utf-8', errors='replace')
     return text[:50000], None
 
+def pipeline_work_root(pipeline):
+    """The folder a pipeline works in: its own setting, else <code root>/pipelines/<id>/
+    (the default the web app fills in when the pipeline is saved), created on use.
+    Never the code root itself, which is usually the home folder."""
+    if (pipeline.get('work_dir') or '').strip():
+        return str(pipeline['work_dir']).strip()
+    root = get_fs_root() / 'pipelines' / str(pipeline['id'])
+    root.mkdir(parents=True, exist_ok=True)
+    return str(root)
+
 def get_fs_root():
     with db_session() as db:
         row = db.execute('SELECT root_path FROM code_sessions WHERE id=?', ('default',)).fetchone()
@@ -2076,7 +2086,7 @@ def execute_job(job):
                 log_event(job_id, {'type': 'feedback_triage',
                                    'targets': sorted(fb_targets), 'reused': sorted(fb_skip)})
 
-        work_root  = str(pipeline.get('work_dir') or get_fs_root())
+        work_root  = pipeline_work_root(pipeline)
 
         def step_uses_fs(s):
             a = next((x for x in all_agents if x['id'] == s.get('agentId')), None)
@@ -2196,7 +2206,8 @@ def execute_job(job):
                     ]
                     if agent_tools_cfg.get('files') or agent_tools_cfg.get('shell'):
                         tool_lines.append(
-                            f'WORKSPACE ROOT: {work_root} — every file path MUST start with this prefix.')
+                            f'WORKSPACE ROOT: {work_root} — this pipeline\'s own folder (your agent zone). '
+                            f'Keep every file of this pipeline in it: every file path MUST start with this prefix.')
                         if agent_tools_cfg.get('shell'):
                             tool_lines.append(environment_note())
                         if user_fb:
@@ -2571,7 +2582,7 @@ def execute_dynamic_job(job, pipeline, all_agents, cfg, router, base_ctx, pm_mod
         return
 
     try:
-        work_root = pipeline.get('work_dir') or str(get_fs_root())
+        work_root = pipeline_work_root(pipeline)
         Path(work_root).mkdir(parents=True, exist_ok=True)
         git_ok = git_workspace_ready(work_root)
 
@@ -2679,7 +2690,8 @@ def execute_dynamic_job(job, pipeline, all_agents, cfg, router, base_ctx, pm_mod
                 agent_tools_cfg = json.loads(agent.get('tools') or '{}')
                 agent_tools = build_tools(agent_tools_cfg)
                 if agent_tools and (agent_tools_cfg.get('files') or agent_tools_cfg.get('shell')):
-                    sys_parts.append(f'WORKSPACE ROOT: {work_root} — every file path MUST start with this prefix.')
+                    sys_parts.append(f'WORKSPACE ROOT: {work_root} — this pipeline\'s own folder (your agent zone). '
+                                     f'Keep every file of this pipeline in it: every file path MUST start with this prefix.')
                 if agent_tools and agent_tools_cfg.get('shell'):
                     sys_parts.append(environment_note())
 
