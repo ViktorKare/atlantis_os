@@ -430,10 +430,35 @@ def check_ollama(ip, port):
     except Exception:
         return False, 0
 
-def check_host_status(ip, port):
+def check_engine(engine):
+    """Up/loaded for an OpenAI-compatible engine. Basalt answers /health without
+    a key; other engines get a keyed /models probe."""
+    root = engine['base_url'].rstrip('/')
+    root = root[:-3] if root.endswith('/v1') else root
+    out = {'name': engine['name'], 'up': False, 'loaded': None}
+    try:
+        with urllib.request.urlopen(f'{root}/health', timeout=1.5) as resp:
+            data = json.loads(resp.read() or b'{}')
+            out.update(up=True, loaded=data.get('loaded'))
+            return out
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(f"{engine['base_url'].rstrip('/')}/models",
+                                     headers={'Authorization': f"Bearer {engine.get('api_key') or ''}"})
+        with urllib.request.urlopen(req, timeout=1.5):
+            out['up'] = True
+    except Exception:
+        pass
+    return out
+
+def check_host_status(ip, port, engines_here=()):
     online = ping_host(ip)
     ollama_running, model_count = check_ollama(ip, port) if online else (False, 0)
-    return {'online': online, 'ollamaRunning': ollama_running, 'modelCount': model_count}
+    engines_st = [check_engine(e) if online else {'name': e['name'], 'up': False, 'loaded': None}
+                  for e in engines_here]
+    return {'online': online, 'ollamaRunning': ollama_running, 'modelCount': model_count,
+            'engines': engines_st}
 
 def check_ssh_access(ip, ssh_user):
     """Real key-based auth check, not just a port-22 probe. BatchMode=yes
@@ -888,6 +913,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._get_job(p.split('/')[3])
         elif p == '/api/tools':             self._get_tools()
         elif p == '/api/engines/models':    self._engines_models()
+        elif p.startswith('/api/engines/') and '/manager/' in p:
+            self._engine_manager('GET', p, None)
         elif p.startswith('/api/agent/runs/') and p.endswith('/stream'):
             self._agent_run_stream(p.split('/')[4])
         elif p == '/api/debug/status':      self._get_debug_status()
@@ -946,6 +973,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._agent_run_cancel(p.split('/')[4])
         elif p == '/api/code/ghost-text':    self._code_ghost_text(body)
         elif p == '/api/code/apply-merge':   self._code_apply_merge(body)
+        elif p.startswith('/api/engines/') and '/manager/' in p:
+            self._engine_manager('POST', p, body)
         elif p == '/api/debug/restart':     self._restart_worker()
         elif p == '/api/system/update':     self._post_system_update(body)
         elif p == '/api/system/restart':    self._post_system_restart()
@@ -1330,9 +1359,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 'SELECT id, ip, ollama_port, mac, ssh_user, os, gpu_arch, gpu_name FROM network_hosts'
             ).fetchall())
         results = {}
+        # Engines (Settings > Engines) whose URL points at a host show on its card too.
+        engines_mod, cfg = self._engines_cfg()
+        by_host = {}
+        for e in engines_mod.load_engines(cfg):
+            hostname = urllib.parse.urlparse(e['base_url']).hostname
+            by_host.setdefault(hostname, []).append(e)
         if rows:
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(rows)) as pool:
-                futures = {pool.submit(check_host_status, r['ip'], r['ollama_port']): r['id']
+                futures = {pool.submit(check_host_status, r['ip'], r['ollama_port'], by_host.get(r['ip'], ())): r['id']
                            for r in rows}
                 for fut in concurrent.futures.as_completed(futures):
                     results[futures[fut]] = fut.result()
@@ -2371,9 +2406,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             default_model=body.get('model') or None)
         self._json({'content': merged} if merged is not None else {'reason': reason})
 
-    def _engines_models(self):
-        """Models on the OpenAI-compatible engines (Settings > Engines), as
-        "<engine>::<model>" ids the model pickers can offer next to Ollama's."""
+    def _engines_cfg(self):
         sys.path.insert(0, str(ROOT_DIR / 'agent'))
         import engines
         with get_db() as db:
@@ -2382,7 +2415,54 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             cfg = {'engines': json.loads(row['value']) if row else []}
         except ValueError:
             cfg = {'engines': []}
+        return engines, cfg
+
+    def _engines_models(self):
+        """Models on the OpenAI-compatible engines (Settings > Engines), as
+        "<engine>::<model>" ids the model pickers can offer next to Ollama's,
+        with their parameter counts where known."""
+        engines, cfg = self._engines_cfg()
         self._json(engines.all_models(cfg))
+
+    # The Basalt manager's routes Atlantis passes through, by method.
+    _MANAGER_GET = {'status', 'catalog', 'packs', 'downloads'}
+    _MANAGER_POST = {'downloads', 'downloads/cancel', 'fit', 'activate', 'deactivate', 'delete'}
+
+    def _engine_manager(self, method, path, body):
+        """/api/engines/<id>/manager/<route>: the engine's Basalt manager on the
+        GPU machine (tools/basalt_manager.py), with the engine's key added here so
+        the browser never holds it."""
+        parts = path.split('/', 5)          # ['', 'api', 'engines', id, 'manager', route]
+        route = parts[5] if len(parts) > 5 else ''
+        allowed = self._MANAGER_GET if method == 'GET' else self._MANAGER_POST
+        if route not in allowed:
+            self._json({'error': f'unknown manager route: {route}'}, 404)
+            return
+        engines, cfg = self._engines_cfg()
+        engine = engines.find_engine(cfg, parts[3])
+        if engine is None:
+            self._json({'error': f'no engine "{parts[3]}" in Settings > Engines'}, 404)
+            return
+        timeout = 200 if route == 'fit' else 120 if route in ('activate', 'deactivate', 'catalog') else 20
+        try:
+            data = engines.manager_request(engine, method, '/' + route, body if method == 'POST' else None,
+                                           timeout=timeout)
+        except ValueError as e:
+            self._json({'error': str(e)}, 400)
+            return
+        except urllib.error.HTTPError as e:
+            try:
+                msg = json.loads(e.read() or b'{}').get('error') or str(e)
+            except ValueError:
+                msg = str(e)
+            self._json({'error': msg}, e.code if 400 <= e.code < 500 else 502)
+            return
+        except Exception as e:
+            self._json({'error': f"{engine['name']} manager unreachable: {e}"}, 502)
+            return
+        if route in ('activate', 'deactivate', 'delete'):
+            engines._MODELS_CACHE['at'] = 0.0       # the model list changed
+        self._json(data)
 
     def _get_tools(self):
         qs = urllib.parse.parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}

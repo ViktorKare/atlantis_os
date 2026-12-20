@@ -3831,6 +3831,7 @@ button:not(:disabled):active {
   font-size: 12px;
 }
 #models-filters select:focus { outline: none; border-color: var(--accent); }
+#models-toolbar[hidden], #models-filters[hidden], #models-results[hidden], #models-basalt[hidden] { display: none; }
 #models-filter-note { margin-left: auto; font-size: 12px; color: var(--text-dim); }
 
 #models-results { flex: 1; overflow-y: auto; padding: 16px; }
@@ -4468,5 +4469,56 @@ button:not(:disabled):active {
 }
 
 /* Settings > Engines rows: name, URL, key, remove */
-.engine-row { display: grid; grid-template-columns: 1fr 2fr 1.5fr auto; gap: 6px; align-items: center; }
+.engine-row { display: grid; grid-template-columns: 1fr 2fr 1.5fr 2fr auto; gap: 6px; align-items: center; }
 .settings-field.engine-row input:not([type="checkbox"]) { width: auto; min-width: 0; }
+
+/* ── Engine and size badges: where a model runs, and how big it is ─────────── */
+.engine-badge {
+  display: inline-block; padding: 1px 7px; margin-right: 6px; border-radius: 999px;
+  font-size: 11px; font-weight: 700; letter-spacing: 0.02em; text-transform: uppercase;
+  border: 1px solid currentColor; color: var(--text); vertical-align: middle;
+}
+.engine-badge.engine-basalt { color: var(--neon-purple); background: rgba(154, 107, 224, 0.14); }
+.engine-badge.engine-ollama { color: var(--neon-cyan);   background: rgba(45, 217, 232, 0.10); }
+.engine-badge.engine-anthropic { color: var(--accent);   background: rgba(232, 150, 30, 0.12); }
+.param-badge {
+  display: inline-block; padding: 1px 7px; margin-left: 6px; border-radius: 4px;
+  font-size: 11px; font-weight: 700; color: var(--bg); background: var(--warn); vertical-align: middle;
+}
+.model-name { vertical-align: middle; }
+/* A model picker takes the colour of the engine its selected model runs on. */
+select[data-engine="basalt"] { border-color: var(--neon-purple); box-shadow: inset 3px 0 0 var(--neon-purple); }
+select[data-engine="ollama"] { border-color: var(--neon-cyan);   box-shadow: inset 3px 0 0 var(--neon-cyan); }
+select optgroup { font-weight: 700; color: var(--text-dim); }
+select optgroup option { font-weight: 400; color: var(--text); }
+
+/* ── Models page: engine switch and the Basalt side ────────────────────────── */
+#models-engine-tabs { display: flex; gap: 6px; padding: 10px 16px 0; }
+.models-engine-tab {
+  padding: 7px 16px; border-radius: 8px 8px 0 0; border: 1px solid var(--border); border-bottom: none;
+  background: var(--bg2); color: var(--text-dim); font-weight: 600; cursor: pointer;
+}
+.models-engine-tab.active { color: var(--text); background: var(--bg3); }
+.models-engine-tab[data-engine="basalt"].active { box-shadow: inset 0 3px 0 var(--neon-purple); }
+.models-engine-tab[data-engine="ollama"].active { box-shadow: inset 0 3px 0 var(--neon-cyan); }
+.tab-hint { font-size: 11px; font-weight: 400; color: var(--text-dim); }
+#models-basalt { flex: 1; overflow-y: auto; padding: 16px; }
+#models-basalt h3 { margin: 18px 0 6px; font-size: 14px; }
+.basalt-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.basalt-chips { display: flex; gap: 8px; margin-left: auto; flex-wrap: wrap; }
+.hw-chip.fit-gpu { color: var(--success); }
+.hw-chip.fit-cpu { color: var(--accent); }
+.hw-chip.fit-no  { color: var(--danger); }
+.basalt-error { margin: 10px 0; padding: 8px 12px; border: 1px solid var(--danger); border-radius: 6px; color: var(--danger); }
+.basalt-busy  { margin: 10px 0; padding: 8px 12px; border: 1px solid var(--accent); border-radius: 6px; color: var(--accent); }
+.basalt-empty { max-width: 640px; }
+.basalt-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.basalt-files { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+.basalt-file { display: grid; grid-template-columns: 1fr auto auto auto; gap: 10px; align-items: center; font-size: 12px; }
+.basalt-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: monospace; }
+.basalt-file-size { color: var(--text-dim); }
+.basalt-dl { margin: 6px 0 10px; }
+.basalt-dl-name { font-family: monospace; font-size: 12px; margin-bottom: 4px; }
+.basalt-dl-meta { font-size: 12px; color: var(--text-dim); margin-top: 4px; display: flex; gap: 8px; align-items: center; }
+#basalt-downloads .mc-progress-track { height: 6px; }
+.basalt-actions .btn-sm, .basalt-file .btn-sm { flex: none; padding: 3px 9px; font-size: 11px; }

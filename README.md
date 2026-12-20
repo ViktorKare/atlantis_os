@@ -47,6 +47,14 @@ Browse and install models straight from the Ollama library, with RAM/VRAM-aware 
 
 ![Model selector](assets/model-selector.png)
 
+### Basalt, the GPU engine
+On an NVIDIA RTX 50-series (Blackwell) GPU, [Basalt](https://github.com/jesdga95/basalt) runs models several times faster than Ollama. Add it in Settings > Engines (its URL, API key and manager URL) and its models show up in every model picker, marked with their engine and size. To download and switch Basalt models from the Models page, run the small helper next to Basalt:
+
+    python tools/basalt_manager.py --basalt-dir <basalt folder> --config basalt.json \
+        --models-dir <models folder> --api-key-file api-key.txt --restart-task Basalt
+
+It listens on port 8081 and needs Basalt's API key for every request. The installer recommends Basalt when it finds such a GPU.
+
 ### Host models across your network
 Point Atlantis at Ollama instances on other machines on your LAN and route work to whichever host is available — turn your home network into a shared model pool.
 

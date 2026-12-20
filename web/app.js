@@ -323,6 +323,7 @@ function addEngineRow(e = {}) {
     <input type="text" class="engine-name" placeholder="Name (e.g. Basalt)" value="${escHtml(e.name || '')}">
     <input type="text" class="engine-url" placeholder="http://host:8080/v1" value="${escHtml(e.base_url || '')}">
     <input type="password" class="engine-key" placeholder="API key (optional)" autocomplete="off" value="${escHtml(e.api_key || '')}">
+    <input type="text" class="engine-manager" placeholder="Basalt manager (optional), http://host:8081" value="${escHtml(e.manager || '')}">
     <button type="button" class="btn-sm engine-remove" title="Remove">✕</button>`;
   row.querySelector('.engine-remove').addEventListener('click', () => row.remove());
   document.getElementById('engines-list').appendChild(row);
@@ -335,6 +336,7 @@ function readEngineRows() {
       name,
       base_url: r.querySelector('.engine-url').value.trim(),
       api_key: r.querySelector('.engine-key').value.trim(),
+      manager: r.querySelector('.engine-manager').value.trim(),
     };
   }).filter(e => e.name && e.base_url);
 }
@@ -373,9 +375,7 @@ function initSettingsForm() {
   if (maxSteps) maxSteps.value = settings.agentMaxSteps || 200;
   const pmSel = document.getElementById('setting-pipeline-model');
   if (pmSel) {
-    pmSel.innerHTML = models.map(m =>
-      `<option value="${escHtml(m)}"${m === settings.pipelineManagerModel ? ' selected' : ''}>${escHtml(m)}</option>`
-    ).join('');
+    pmSel.innerHTML = modelOptionsHtml(settings.pipelineManagerModel);
     if (settings.pipelineManagerModel && models.includes(settings.pipelineManagerModel))
       pmSel.value = settings.pipelineManagerModel;
   }
@@ -389,6 +389,11 @@ function initSettingsForm() {
   const csUrl = document.getElementById('setting-code-server-url');
   if (csUrl) csUrl.value = settings.codeServerUrl || CODE_SERVER_DEFAULT;
 
+  const defModelSel = document.getElementById('setting-default-model');
+  if (defModelSel) {
+    defModelSel.innerHTML = '<option value="">First GPU-engine model (automatic)</option>' + modelOptionsHtml(settings.homeModel || '');
+    defModelSel.value = settings.homeModel || '';
+  }
   const defAgentSel = document.getElementById('setting-default-agent');
   if (defAgentSel) {
     defAgentSel.innerHTML = '<option value="">No agent</option>' +
@@ -479,6 +484,7 @@ document.getElementById('save-settings-btn').addEventListener('click', () => {
   settings.agentMaxSteps         = Number.isNaN(maxStepsVal) ? 200 : Math.max(1, Math.min(500, maxStepsVal));
   settings.codeServerUrl         = document.getElementById('setting-code-server-url')?.value.trim() || CODE_SERVER_DEFAULT;
   settings.defaultAgentId        = document.getElementById('setting-default-agent')?.value || '';
+  settings.homeModel             = document.getElementById('setting-default-model')?.value || '';
   settings.defaultAgentIdFallback = document.getElementById('setting-default-agent-fallback')?.value || '';
   settings.codeGhostTextTier    = document.getElementById('setting-code-ghost-tier')?.value || 'local';
   const editLimitVal = parseInt(document.getElementById('setting-edit-error-content-limit')?.value, 10);
@@ -709,14 +715,14 @@ function renderAgentEditor(agent) {
       <div class="editor-field">
         <label>Model</label>
         <select id="agent-model">
-          ${models.map(m => `<option value="${escHtml(m)}"${m === agent.model ? ' selected' : ''}>${escHtml(m)}</option>`).join('')}
+          ${modelOptionsHtml(agent.model)}
         </select>
       </div>
       <div class="editor-field">
         <label>Fallback model <span class="label-hint">(used when only limited-capacity hosts are reachable)</span></label>
         <select id="agent-fallback-model">
           <option value=""${!agent.fallbackModel ? ' selected' : ''}>Same as model above</option>
-          ${models.map(m => `<option value="${escHtml(m)}"${m === agent.fallbackModel ? ' selected' : ''}>${escHtml(m)}</option>`).join('')}
+          ${modelOptionsHtml(agent.fallbackModel)}
         </select>
       </div>
       <div class="editor-field">
@@ -986,7 +992,8 @@ async function initHome() {
   homeAgentSelect.value = defAgent ? defAgent.id : '';
 
   homeModelSelect.innerHTML = modelSelect.innerHTML;
-  homeModelSelect.value = defAgent ? pickModel(defAgent, capacity) : state.model;
+  homeModelSelect.value = defAgent ? pickModel(defAgent, capacity) : (defaultModelId() || state.model);
+  syncModelPickerEngine(homeModelSelect);
 
   renderHomeRecent();
   loadHomePipelineRuns();
@@ -1321,7 +1328,7 @@ async function renderTaskEditor(task) {
       <div class="editor-field">
         <label>Model</label>
         <select id="task-model">
-          ${models.map(m => `<option value="${escHtml(m)}"${m === task.model ? ' selected' : ''}>${escHtml(m)}</option>`).join('')}
+          ${modelOptionsHtml(task.model)}
         </select>
       </div>
 
@@ -1453,40 +1460,116 @@ async function load() {
 // without needing a manual reload.
 const MODELS_POLL_MS = 20000;
 let modelsUnreachable = false;
+// id -> {engine: 'Basalt' | 'Ollama' | ..., engineId, name, params: '35B, 3B active' | '8B' | ''}
+let modelInfo = {};
+
+// "8.0B" -> "8B", "271.00M" -> "271M": Ollama's parameter_size, tidied.
+function tidyParams(p) {
+  const m = /^([\d.]+)\s*([BMK])$/i.exec((p || '').trim());
+  return m ? `${parseFloat(m[1])}${m[2].toUpperCase()}` : (p || '');
+}
+// The default model: Settings > Chat defaults > Default model if it is available,
+// else the first model on a GPU engine (Basalt), else nothing (callers fall back).
+function defaultModelId() {
+  const pref = settings.homeModel || '';
+  if (pref && models.includes(pref)) return pref;
+  return models.find(id => modelEngine(id) !== 'Ollama') || '';
+}
+function modelEngine(id) {
+  if (modelInfo[id]?.engine) return modelInfo[id].engine;
+  if (!id || !id.includes('::')) return 'Ollama';
+  const eid = id.split('::')[0];
+  const e = (settings.engines || []).find(x =>
+    (x.id || x.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') === eid);
+  return e?.name || eid;
+}
+function modelLabel(id) {
+  const info = modelInfo[id];
+  if (!info) return id;
+  return `${info.engine} · ${info.name}${info.params ? ` — ${info.params}` : ''}`;
+}
+// <option>s grouped by engine (GPU engines first), each labelled with its engine
+// and size, so the closed picker says where the model runs too. A selected id the
+// engines don't list right now is kept as its own option instead of being lost.
+function modelOptionsHtml(selected, list = models) {
+  const groups = new Map();
+  for (const id of list) {
+    const eng = modelEngine(id);
+    if (!groups.has(eng)) groups.set(eng, []);
+    groups.get(eng).push(id);
+  }
+  const order = [...groups.keys()].sort((a, b) => (a === 'Ollama') - (b === 'Ollama') || a.localeCompare(b));
+  const opt = id => `<option value="${escHtml(id)}"${id === selected ? ' selected' : ''}>${escHtml(modelLabel(id))}</option>`;
+  let html = order.map(eng => {
+    const heading = eng === 'Ollama' ? 'Ollama' : `${eng} (GPU engine)`;
+    return `<optgroup label="${escHtml(heading)}">${groups.get(eng).map(opt).join('')}</optgroup>`;
+  }).join('');
+  if (selected && !list.includes(selected)) {
+    html = `<option value="${escHtml(selected)}" selected>${escHtml(selected)} (not available now)</option>` + html;
+  }
+  return html;
+}
+// HTML badges for places that show a model as text.
+function modelBadgesHtml(id) {
+  if (!id) return '—';
+  const eng = modelEngine(id);
+  const info = modelInfo[id];
+  const name = info ? info.name : id.split('::').pop();
+  return `<span class="engine-badge engine-${escHtml(eng.toLowerCase())}">${escHtml(eng)}</span>` +
+    `<span class="model-name">${escHtml(name)}</span>` +
+    (info?.params ? `<span class="param-badge">${escHtml(info.params)}</span>` : '');
+}
+// Colour a picker by the engine of its selected model.
+function syncModelPickerEngine(sel) {
+  if (!sel) return;
+  const eng = sel.value ? modelEngine(sel.value).toLowerCase() : '';
+  sel.dataset.engine = eng;
+}
+
 async function fetchModels() {
+  // Each source on its own: Ollama being down must not hide Basalt's models.
+  const fetched = [], info = {};
+  let reached = false;
+  try {
+    const eng = await api('GET', '/api/engines/models');
+    for (const m of eng.models || []) {
+      fetched.push(m.id);
+      info[m.id] = { engine: m.engine, engineId: m.engine_id, name: m.model, params: m.params_label || '' };
+    }
+    reached = reached || (eng.models || []).length > 0;
+  } catch (_) {}
   try {
     const res  = await fetch(`${await resolveOllama()}/api/tags`);
     const data = await res.json();
-    const fetched = (data.models || []).map(m => m.name);
-    // Models on other engines (Settings > Engines), as "engine::model".
-    try {
-      const eng = await api('GET', '/api/engines/models');
-      fetched.push(...(eng.models || []).map(m => m.id));
-    } catch (_) {}
-    const changed = modelsUnreachable ||
-      fetched.length !== models.length || fetched.some((n, i) => n !== models[i]);
-    models = fetched;
-    modelsUnreachable = false;
-    // Only touch the DOM when the list actually changed — an unchanged poll
-    // must never disturb whatever the user currently has selected.
-    if (changed) {
-      modelSelect.innerHTML = models.length
-        ? models.map(n => `<option value="${n}">${n}</option>`).join('')
-        : '<option value="">No models found</option>';
-      if (state.model && models.includes(state.model)) {
-        modelSelect.value = state.model;
-      } else {
-        state.model = models[0] || '';
-        modelSelect.value = state.model;
-      }
+    for (const m of data.models || []) {
+      fetched.push(m.name);
+      info[m.name] = { engine: 'Ollama', engineId: 'ollama', name: m.name,
+                       params: tidyParams(m.details?.parameter_size), quant: m.details?.quantization_level || '' };
     }
-  } catch {
+    reached = true;
+  } catch (_) {}
+  modelInfo = info;
+  if (!reached) {
     if (!modelsUnreachable) {
       modelsUnreachable = true;
       models = [];
-      modelSelect.innerHTML = '<option value="">Could not reach Ollama</option>';
+      modelSelect.innerHTML = '<option value="">Could not reach Ollama or any engine</option>';
     }
+    return;
   }
+  const changed = modelsUnreachable ||
+    fetched.length !== models.length || fetched.some((n, i) => n !== models[i]);
+  models = fetched;
+  modelsUnreachable = false;
+  // Only touch the DOM when the list actually changed — an unchanged poll
+  // must never disturb whatever the user currently has selected.
+  if (changed) {
+    if (!models.includes(state.model)) state.model = defaultModelId() || models[0] || '';
+    modelSelect.innerHTML = models.length ? modelOptionsHtml(state.model) : '<option value="">No models found</option>';
+    modelSelect.value = state.model;
+  }
+  syncModelPickerEngine(modelSelect);
+  syncModelPickerEngine(homeModelSelect);
 }
 function startModelsPolling() {
   setInterval(fetchModels, MODELS_POLL_MS);
@@ -2057,8 +2140,26 @@ document.addEventListener('click', closeToolbarMenus);
 
 modelSelect.addEventListener('change', () => {
   state.model = modelSelect.value;
+  syncModelPickerEngine(modelSelect);
   save(); // persists model to current thread
 });
+homeModelSelect.addEventListener('change', () => syncModelPickerEngine(homeModelSelect));
+// Every other model picker (agent editor, tasks, plans, pipelines, settings) is
+// re-rendered in many places: colour them when they appear or change.
+const MODEL_PICKER_IDS = ['agent-model', 'agent-fallback-model', 'task-model', 'plan-model', 'pd-pm-model',
+                          'setting-default-model', 'model-select', 'home-model-select'];
+function syncAllModelPickers() {
+  for (const id of MODEL_PICKER_IDS) syncModelPickerEngine(document.getElementById(id));
+}
+document.addEventListener('change', e => {
+  if (MODEL_PICKER_IDS.includes(e.target?.id)) syncModelPickerEngine(e.target);
+});
+let _pickerSyncPending = false;
+new MutationObserver(() => {
+  if (_pickerSyncPending) return;
+  _pickerSyncPending = true;
+  requestAnimationFrame(() => { _pickerSyncPending = false; syncAllModelPickers(); });
+}).observe(document.body, { childList: true, subtree: true });
 
 clearBtn.addEventListener('click', () => {
   const t = activeThread();
@@ -2252,7 +2353,7 @@ function renderPlanEditor(name, content) {
     <div class="plans-toolbar">
       <input type="text" id="plan-title" class="plan-title-input" value="${escHtml(name.replace(/\.md$/, ''))}">
       <select id="plan-model">
-        ${models.map(m => `<option value="${escHtml(m)}"${m === state.model ? ' selected' : ''}>${escHtml(m)}</option>`).join('')}
+        ${modelOptionsHtml(state.model)}
       </select>
       <button id="plan-preview-toggle" class="plan-preview-toggle">Preview</button>
       <button id="delete-plan-btn" class="btn-danger">Delete</button>
@@ -3667,7 +3768,7 @@ function closePipeDetail() {
 function buildPipeSettingsHtml() {
   const p = activePipe;
   const agOpts = agents.map(a => `<option value="${a.id}"${a.id===p.pmAgentId?' selected':''}>${escHtml(a.name)}</option>`).join('');
-  const mdOpts = models.map(m => `<option value="${m}"${m===p.pmModel?' selected':''}>${escHtml(m)}</option>`).join('');
+  const mdOpts = modelOptionsHtml(p.pmModel);
   const mode = p.mode || 'fixed';
   const rosterIds = new Set(p.roster || []);
   const rosterHtml = agents.length ? agents.map(a => `
@@ -5082,7 +5183,7 @@ async function loadBrainPanel() {
     ${status.agents.map(a => `
       <div class="brain-db-item">
         <span class="brain-db-name">${escHtml(a.name)}</span>
-        <span class="brain-db-sub">${escHtml(a.model || '—')}</span>
+        <span class="brain-db-sub">${modelBadgesHtml(a.model)}</span>
       </div>`).join('')}` : '';
 
   const tasksHtml = status.tasks?.length ? `
@@ -5553,7 +5654,10 @@ function initModels() {
       loadLocalModels();
     });
     searchHub();
+    initModelsEngineTabs();
   }
+  // Basalt first when a Basalt manager is set up; the choice sticks while the page is open.
+  showModelsEngine(modelsUI.engine || (managedEngines().length ? 'basalt' : 'ollama'));
   // Host selection always resets to Auto when the tab is (re-)activated.
   modelsUI.hostId = '';
   loadSysinfo('');
@@ -5564,6 +5668,271 @@ function initModels() {
     sel.value = '';
   });
   loadLocalModels();
+}
+
+// ── Models: Basalt ────────────────────────────────────────────────────────────
+// The Basalt side of the Models page talks to the engine's Basalt manager
+// (tools/basalt_manager.py on the GPU machine) through /api/engines/<id>/manager/*.
+const basaltUI = { engine: null, status: null, catalog: null, downloads: [], fits: {}, busy: '',
+                   pollTimer: null, error: '' };
+
+function managedEngines() {
+  return (settings.engines || []).filter(e => (e.manager || '').trim() && (e.base_url || '').trim())
+    .map(e => ({ ...e, id: (e.id || e.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') }));
+}
+
+async function mgrApi(method, route, body) {
+  const opts = { method, headers: {} };
+  if (body !== undefined) { opts.body = JSON.stringify(body); opts.headers['Content-Type'] = 'application/json'; }
+  const r = await fetch(`/api/engines/${encodeURIComponent(basaltUI.engine.id)}/manager/${route}`, opts);
+  let data = {};
+  try { data = await r.json(); } catch (_) {}
+  if (!r.ok) throw new Error(data.error || `${route}: HTTP ${r.status}`);
+  return data;
+}
+
+function initModelsEngineTabs() {
+  document.querySelectorAll('.models-engine-tab').forEach(btn =>
+    btn.addEventListener('click', () => showModelsEngine(btn.dataset.engine)));
+}
+
+function showModelsEngine(engine) {
+  modelsUI.engine = engine;
+  document.querySelectorAll('.models-engine-tab').forEach(b => b.classList.toggle('active', b.dataset.engine === engine));
+  const basalt = engine === 'basalt';
+  for (const id of ['models-toolbar', 'models-filters', 'models-results'])
+    document.getElementById(id).hidden = basalt;
+  document.getElementById('models-basalt').hidden = !basalt;
+  if (basalt) loadBasalt(); else { stopBasaltPoll(); loadLocalModels(); }
+}
+
+function stopBasaltPoll() {
+  if (basaltUI.pollTimer) { clearInterval(basaltUI.pollTimer); basaltUI.pollTimer = null; }
+}
+
+async function loadBasalt(withCatalog = true) {
+  const engines = managedEngines();
+  basaltUI.engine = engines[0] || null;
+  if (!basaltUI.engine) { renderBasalt(); return; }
+  basaltUI.error = '';
+  try {
+    const [status, downloads] = await Promise.all([mgrApi('GET', 'status'), mgrApi('GET', 'downloads')]);
+    basaltUI.status = status;
+    basaltUI.downloads = downloads.downloads || [];
+  } catch (e) {
+    basaltUI.error = e.message;
+  }
+  renderBasalt();
+  if (withCatalog && !basaltUI.error) {
+    try { basaltUI.catalog = await mgrApi('GET', 'catalog'); } catch (e) { basaltUI.error = e.message; }
+    renderBasalt();
+  }
+  stopBasaltPoll();
+  if (basaltUI.downloads.some(d => ['starting', 'downloading'].includes(d.status))) {
+    basaltUI.pollTimer = setInterval(pollBasaltDownloads, 2000);
+  }
+}
+
+async function pollBasaltDownloads() {
+  if (modelsUI.engine !== 'basalt' || !basaltUI.engine) { stopBasaltPoll(); return; }
+  try {
+    basaltUI.downloads = (await mgrApi('GET', 'downloads')).downloads || [];
+  } catch (_) { return; }
+  const running = basaltUI.downloads.some(d => ['starting', 'downloading'].includes(d.status));
+  if (!running) { stopBasaltPoll(); loadBasalt(); return; }
+  renderBasaltDownloads();
+}
+
+function fmtRate(bps) {
+  if (!bps) return '';
+  return bps >= 1e9 ? `${(bps / 1e9).toFixed(2)} GB/s` : `${Math.round(bps / 1e6)} MB/s`;
+}
+
+function basaltDefaultId(alias) { return `${basaltUI.engine.id}::${alias}`; }
+
+function renderBasaltSidebar() {
+  if (modelsUI.engine !== 'basalt') return;
+  const packs = basaltUI.status?.packs || [];
+  document.getElementById('models-installed-count').textContent = `(${packs.length})`;
+  const list = document.getElementById('models-installed-list');
+  list.innerHTML = packs.length ? packs.map(p => `
+    <div class="installed-model">
+      <div class="im-name" title="${escHtml(p.file)}">${p.alias ? modelBadgesHtml(basaltDefaultId(p.alias)) : escHtml(p.file)}</div>
+      <div class="im-meta">${escHtml([p.params_label, fmtGB(p.bytes), p.active ? 'in Basalt' : 'not in Basalt'].filter(Boolean).join(' · '))}</div>
+    </div>`).join('') : '<div class="models-empty">No Basalt models installed</div>';
+}
+
+function renderBasaltDownloads() {
+  const box = document.getElementById('basalt-downloads');
+  if (!box) return;
+  const ds = basaltUI.downloads.filter(d => d.status !== 'done');
+  box.hidden = !ds.length;
+  box.innerHTML = ds.length ? `<h3>Downloads</h3>` + ds.map(d => {
+    const pct = d.total ? Math.min(100, (d.bytes / d.total) * 100) : 0;
+    const label = d.status === 'downloading'
+      ? `${fmtGB(d.bytes)} of ${fmtGB(d.total)} · ${pct.toFixed(1)}% · ${fmtRate(d.bytes_per_s)}`
+      : d.status === 'failed' ? `failed: ${d.error || ''}` : d.status;
+    const canResume = ['failed', 'cancelled', 'paused'].includes(d.status) && d.repo;
+    return `<div class="basalt-dl">
+      <div class="basalt-dl-name">${escHtml(d.file)}</div>
+      <div class="mc-progress-track"><div class="mc-progress-bar" style="width:${pct}%"></div></div>
+      <div class="basalt-dl-meta">${escHtml(label)}
+        ${['starting', 'downloading'].includes(d.status) ? `<button class="btn-sm" data-dl-cancel="${escHtml(d.file)}">Cancel</button>` : ''}
+        ${canResume ? `<button class="btn-sm" data-dl-resume="${escHtml(d.file)}" data-repo="${escHtml(d.repo)}">Resume</button>` : ''}
+      </div>
+    </div>`;
+  }).join('') : '';
+  box.querySelectorAll('[data-dl-cancel]').forEach(b => b.addEventListener('click', () =>
+    basaltAction(() => mgrApi('POST', 'downloads/cancel', { file: b.dataset.dlCancel }))));
+  box.querySelectorAll('[data-dl-resume]').forEach(b => b.addEventListener('click', () =>
+    basaltDownload(b.dataset.repo, b.dataset.dlResume)));
+}
+
+function fitHtml(file) {
+  const f = basaltUI.fits[file];
+  if (!f) return '';
+  if (f.error) return `<span class="fit-badge fit-no">fit check failed: ${escHtml(f.error)}</span>`;
+  const label = { yes: 'fits on the GPU', ram: 'fits, part in RAM', no: 'does not fit' }[f.verdict] || f.verdict;
+  const cls = { yes: 'fit-gpu', ram: 'fit-cpu', no: 'fit-no' }[f.verdict] || '';
+  return `<span class="fit-badge ${cls}" title="${escHtml(f.why || '')}">Basalt's check: ${escHtml(label)} at ${f.max_context / 1024}k context</span>`;
+}
+
+function renderBasalt() {
+  const box = document.getElementById('models-basalt');
+  if (!box) return;
+  if (!basaltUI.engine) {
+    box.innerHTML = `<div class="basalt-empty">
+      <h3>No Basalt manager set up</h3>
+      <p>Basalt runs models on NVIDIA RTX 50-series GPUs, much faster than Ollama. To download and switch its models here,
+      run <code>tools/basalt_manager.py</code> next to Basalt on the GPU machine, then add its address
+      (for example <code>http://gpu-pc:8081</code>) to the Basalt engine in <b>Settings → Engines</b>.</p></div>`;
+    return;
+  }
+  const st = basaltUI.status;
+  const b = st?.basalt || {};
+  const engineState = b.status === 'unreachable' ? ['Basalt down', 'fit-no']
+    : b.loading ? ['Basalt loading', 'fit-cpu'] : b.loaded ? ['Basalt up · model loaded', 'fit-gpu'] : ['Basalt up · idle', 'fit-gpu'];
+  const chips = st ? [
+    `<span class="hw-chip ${engineState[1]}">${engineState[0]}</span>`,
+    st.gpu ? `<span class="hw-chip">${escHtml(st.gpu.name.replace('NVIDIA GeForce ', ''))} · ${(st.gpu.vram_mib / 1024).toFixed(0)} GB</span>` : '',
+    `<span class="hw-chip">RAM ${(st.ram_bytes / 2 ** 30).toFixed(0)} GB</span>`,
+    `<span class="hw-chip">Disk free ${fmtGB(st.disk_free)}</span>`,
+  ].join('') : '';
+  const def = settings.homeModel || '';
+  const packs = st?.packs || [];
+  const installed = packs.length ? packs.map(p => {
+    const id = p.alias ? basaltDefaultId(p.alias) : '';
+    const isDef = id && id === def;
+    return `<div class="model-card basalt-pack">
+      <div class="mc-head">
+        <span class="mc-name">${p.alias ? modelBadgesHtml(id) : escHtml(p.file)}</span>
+        ${isDef ? '<span class="cap-chip installed-chip">default model</span>' : ''}
+      </div>
+      <div class="mc-desc">${escHtml(p.file)} · ${fmtGB(p.bytes)} · ${p.active ? `in Basalt as <code>${escHtml(p.alias)}</code>` : 'downloaded, not in Basalt yet'}</div>
+      <div class="mc-chips">${!p.alias && p.params_label ? `<span class="param-badge">${escHtml(p.params_label)}</span>` : ''} ${fitHtml(p.file)}</div>
+      <div class="mc-actions basalt-actions">
+        <button class="btn-sm" data-fit="${escHtml(p.file)}">Check fit</button>
+        ${p.active
+          ? `${isDef ? '' : `<button class="btn-sm" data-default="${escHtml(id)}">Make default</button>`}
+             <button class="btn-sm" data-deactivate="${escHtml(p.alias)}">Remove from Basalt</button>`
+          : `<button class="btn-sm btn-primary" data-activate="${escHtml(p.file)}">Use in Basalt</button>
+             <button class="btn-sm btn-danger" data-delete="${escHtml(p.file)}">Delete file</button>`}
+      </div>
+    </div>`;
+  }).join('') : '<div class="models-empty">No Basalt models installed yet. Download one below.</div>';
+
+  const cat = basaltUI.catalog;
+  const catalog = !cat ? '<div class="models-empty">Loading the catalog…</div>' : cat.models.map(m => {
+    const files = (m.files || []).map(f => {
+      const fitCls = f.fit === 'likely' ? 'fit-gpu' : f.fit === 'too_big' ? 'fit-no' : '';
+      const fitLabel = f.fit === 'likely' ? 'likely fits' : f.fit === 'too_big' ? 'too big for this machine' : 'fit unknown';
+      const dl = basaltUI.downloads.find(d => d.file === f.file && ['starting', 'downloading'].includes(d.status));
+      const btn = f.installed ? '<span class="cap-chip installed-chip">installed</span>'
+        : dl ? '<span class="cap-chip">downloading…</span>'
+        : `<button class="btn-sm${f.fit === 'likely' ? ' btn-primary' : ''}" data-download="${escHtml(f.file)}" data-repo="${escHtml(m.repo)}" data-fit="${escHtml(f.fit)}">Download</button>`;
+      return `<div class="basalt-file">
+        <span class="basalt-file-name" title="${escHtml(f.file)}">${escHtml(f.file)}</span>
+        <span class="basalt-file-size">${fmtGB(f.bytes)}</span>
+        <span class="fit-badge ${fitCls}" title="${escHtml(f.fit_why || '')}">${fitLabel}</span>
+        ${btn}
+      </div>`;
+    }).join('') || `<div class="mc-desc">No published pack${m.error ? ` (${escHtml(m.error)})` : ''}; see Basalt's guide <code>${escHtml(m.guide || '')}</code>.</div>`;
+    const inputs = (m.input || []).map(i => `<span class="cap-chip">${escHtml(i)}</span>`).join('');
+    return `<div class="model-card">
+      <div class="mc-head">
+        <span class="mc-name"><span class="engine-badge engine-basalt">Basalt</span>${escHtml(m.name)}</span>
+        <span class="param-badge">${escHtml(m.params_label || 'size unknown')}</span>
+      </div>
+      <div class="mc-chips">${inputs}<span class="cap-chip">${escHtml(m.type)}</span>
+        <span class="cap-chip">up to ${Math.round(m.maxContext / 1024)}k context</span></div>
+      <div class="basalt-files">${files}</div>
+    </div>`;
+  }).join('');
+
+  box.innerHTML = `
+    <div class="basalt-head">
+      <div><b>${escHtml(basaltUI.engine.name)}</b> <span class="tab-hint">${escHtml(basaltUI.engine.manager)}</span></div>
+      <div class="basalt-chips">${chips}</div>
+    </div>
+    ${basaltUI.error ? `<div class="basalt-error">${escHtml(basaltUI.error)}</div>` : ''}
+    ${basaltUI.busy ? `<div class="basalt-busy">${escHtml(basaltUI.busy)}</div>` : ''}
+    <div id="basalt-downloads" hidden></div>
+    <h3>Installed on ${escHtml(basaltUI.engine.name)}</h3>
+    <p class="settings-hint">Basalt keeps one model loaded at a time: agents on different Basalt models make it swap models, which takes 7 to 15 seconds each time.</p>
+    ${installed}
+    <h3>Catalog</h3>
+    <p class="settings-hint">Basalt's own model list with the packs on Hugging Face. "Likely fits" is a guess from the file size, GPU and RAM; after downloading, "Check fit" asks Basalt itself.</p>
+    ${catalog}`;
+  renderBasaltDownloads();
+  renderBasaltSidebar();
+
+  box.querySelectorAll('[data-download]').forEach(btn => btn.addEventListener('click', () => {
+    if (btn.dataset.fit === 'too_big' && !confirm(`${btn.dataset.download} is probably too big for this machine. Download it anyway?`)) return;
+    basaltDownload(btn.dataset.repo, btn.dataset.download);
+  }));
+  box.querySelectorAll('[data-fit]').forEach(btn => {
+    if (btn.dataset.download) return;
+    btn.addEventListener('click', async () => {
+      const file = btn.dataset.fit;
+      btn.disabled = true; btn.textContent = 'Checking…';
+      try { basaltUI.fits[file] = await mgrApi('POST', 'fit', { file, max_context: 65536 }); }
+      catch (e) { basaltUI.fits[file] = { error: e.message }; }
+      renderBasalt();
+    });
+  });
+  box.querySelectorAll('[data-activate]').forEach(btn => btn.addEventListener('click', () =>
+    basaltAction(() => mgrApi('POST', 'activate', { file: btn.dataset.activate }),
+                 'Adding it to Basalt and restarting Basalt…')));
+  box.querySelectorAll('[data-deactivate]').forEach(btn => btn.addEventListener('click', () => {
+    if (!confirm(`Remove ${btn.dataset.deactivate} from Basalt? Agents using it will stop working until you pick another model. The file stays on disk.`)) return;
+    basaltAction(() => mgrApi('POST', 'deactivate', { alias: btn.dataset.deactivate }), 'Removing it and restarting Basalt…');
+  }));
+  box.querySelectorAll('[data-delete]').forEach(btn => btn.addEventListener('click', () => {
+    if (!confirm(`Delete ${btn.dataset.delete} from the GPU machine's disk?`)) return;
+    basaltAction(() => mgrApi('POST', 'delete', { file: btn.dataset.delete }));
+  }));
+  box.querySelectorAll('[data-default]').forEach(btn => btn.addEventListener('click', async () => {
+    settings.homeModel = btn.dataset.default;
+    await saveSettings().catch(() => {});
+    renderBasalt();
+  }));
+}
+
+async function basaltDownload(repo, file) {
+  await basaltAction(() => mgrApi('POST', 'downloads', { repo, file }));
+}
+
+async function basaltAction(fn, busyText = '') {
+  basaltUI.busy = busyText; basaltUI.error = '';
+  renderBasalt();
+  try { await fn(); } catch (e) { basaltUI.error = e.message; }
+  basaltUI.busy = '';
+  await loadBasalt(false);
+  if (basaltUI.catalog) {
+    try { basaltUI.catalog = await mgrApi('GET', 'catalog'); } catch (_) {}
+    renderBasalt();
+  }
+  fetchModels();
 }
 
 async function loadSysinfo(hostId = '') {
@@ -5601,6 +5970,7 @@ async function loadLocalModels() {
     data = await api('GET', `/api/models/local${q}`);
   } catch { data = { models: [] }; }
   modelsUI.installed = data.models || [];
+  if (modelsUI.engine === 'basalt') return;   // the sidebar shows Basalt's packs then
   document.getElementById('models-installed-count').textContent = `(${modelsUI.installed.length})`;
   const list = document.getElementById('models-installed-list');
   if (!modelsUI.installed.length) {
@@ -5609,7 +5979,7 @@ async function loadLocalModels() {
   }
   list.innerHTML = modelsUI.installed.map(m => {
     const d = m.details || {};
-    const meta = [d.parameter_size, d.quantization_level, fmtGB(m.size)].filter(Boolean).join(' · ');
+    const meta = [tidyParams(d.parameter_size), d.quantization_level, fmtGB(m.size)].filter(Boolean).join(' · ');
     return `<div class="installed-model">
       <div class="im-name" title="${escHtml(m.name)}">${escHtml(m.name)}</div>
       <div class="im-meta">${escHtml(meta)}</div>
@@ -5903,6 +6273,7 @@ function renderHostList() {
         <span class="host-dot ${dotClass}"></span>
         <span class="host-name">${escHtml(h.name)}</span>
         <span class="host-pill host-pill-${statusCls}">${escHtml(statusLabel)}</span>
+        ${(st.engines || []).map(e => `<span class="host-pill ${e.up ? 'host-pill-up' : 'host-pill-down'}">${escHtml(e.name)} ${e.up ? (e.loaded ? 'up · loaded' : 'up') : 'down'}</span>`).join('')}
       </div>
       <div class="host-ip">${escHtml(h.ip)}:${h.ollamaPort}</div>
       <div class="host-mac">${h.mac ? escHtml(h.mac) : 'No MAC saved'}</div>

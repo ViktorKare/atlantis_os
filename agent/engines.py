@@ -35,8 +35,49 @@ def load_engines(cfg):
         seen.add(eid)
         out.append({'id': eid, 'name': (e.get('name') or eid).strip(),
                     'base_url': e['base_url'].strip().rstrip('/'),
-                    'api_key': _key(e.get('api_key'))})
+                    'api_key': _key(e.get('api_key')),
+                    # Optional: a Basalt manager (tools/basalt_manager.py) next to the engine,
+                    # for model sizes, downloads and switching models from the Models page.
+                    'manager': (e.get('manager') or '').strip().rstrip('/')})
     return out
+
+
+def parse_params(name):
+    """(35.0, 3.0) for 'Qwen4-35B-A3B-NVFP4', (8.0, None) for '8.0B', (None, None) when the
+    name doesn't say. Same rule as tools/basalt_manager.py."""
+    m = re.search(r'(?<![\d.])(\d+(?:\.\d+)?)B(?:-A(\d+(?:\.\d+)?)B)?(?![a-z])', name or '')
+    if not m:
+        return None, None
+    return float(m.group(1)), (float(m.group(2)) if m.group(2) else None)
+
+
+def params_label(total, active=None):
+    if total is None:
+        return ''
+    return f'{total:g}B, {active:g}B active' if active else f'{total:g}B'
+
+
+def manager_request(engine, method, path, body=None, timeout=20):
+    """JSON from the engine's Basalt manager. Raises ValueError when it has none."""
+    if not engine.get('manager'):
+        raise ValueError(f"{engine['name']} has no manager URL in Settings > Engines")
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(engine['manager'] + path, data=data, method=method,
+                                 headers={'Content-Type': 'application/json',
+                                          'Authorization': f"Bearer {engine['api_key']}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def _manager_sizes(engine):
+    """{alias: (total, active)} from the manager's config listing, or {} without one."""
+    if not engine.get('manager'):
+        return {}
+    try:
+        packs = manager_request(engine, 'GET', '/packs', timeout=3)
+        return {m['alias']: (m.get('params'), m.get('active_params')) for m in packs.get('config_models') or []}
+    except Exception:
+        return {}
 
 
 def _key(value):
@@ -110,8 +151,12 @@ def all_models(cfg, max_age=20):
     models, errors = [], {}
     for e in engines:
         try:
+            sizes = _manager_sizes(e)
             for m in list_models(e):
-                models.append({'id': f"{e['id']}{SEP}{m}", 'engine': e['name'], 'model': m})
+                total, active = sizes.get(m) or parse_params(m)
+                models.append({'id': f"{e['id']}{SEP}{m}", 'engine': e['name'], 'engine_id': e['id'],
+                               'model': m, 'params': total, 'active_params': active,
+                               'params_label': params_label(total, active)})
         except urllib.error.HTTPError as err:
             errors[e['id']] = http_error_text(e, err)
         except Exception as err:

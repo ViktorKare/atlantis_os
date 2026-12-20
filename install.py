@@ -56,7 +56,8 @@ Atlantis is installed and starting now.
   Restart: restart.sh / restart.command / restart.bat
 
 Once it's open, go to the Models tab and install a model sized for your
-hardware (look for the fit badges).
+hardware (look for the fit badges). With Basalt set up, its side of the
+Models page downloads and switches Basalt models too.
 """
 
 
@@ -292,6 +293,66 @@ def setup_ollama(os_name):
     print('Ollama installed but not responding yet — it will start alongside Atlantis.')
 
 
+BASALT_URL = 'https://github.com/jesdga95/basalt'
+
+BASALT_TEXT = """
+Recommended: Basalt, a second inference engine for NVIDIA RTX 50-series (Blackwell) GPUs.
+
+  {gpu} was found. On such a card Basalt runs models several times faster than
+  Ollama (about 300 tokens/s against 50 on an RTX 5070 Ti with a 35B model) and
+  can use models bigger than the card by keeping part of them in RAM.
+
+  Basalt is installed separately: see {url}
+  (it needs the CUDA 13 NVIDIA driver and about 35 GB of disk for its first model).
+  To use it from Atlantis:
+    1. Start Basalt with an API key: basalt serve --config basalt.json --host 0.0.0.0 --api-key-file api-key.txt
+    2. Start the model manager next to it, so Atlantis can download and switch models:
+         python tools/basalt_manager.py --basalt-dir <basalt folder> --config basalt.json \\
+           --models-dir <models folder> --api-key-file api-key.txt --port 8081
+    3. In Atlantis: Settings > Engines > Add engine: name Basalt, URL http://<this machine>:8080/v1,
+       the API key, and manager http://<this machine>:8081. Its models then show up
+       in every model picker and on the Models page.
+
+  Ollama stays useful next to it: for embeddings, and on machines without such a GPU.
+"""
+
+
+def blackwell_gpu():
+    """The name of an NVIDIA Blackwell GPU (RTX 50-series and up, compute capability
+    10 or higher) on this machine, or None."""
+    smi = shutil.which('nvidia-smi')
+    if not smi:
+        return None
+    try:
+        out = subprocess.run([smi, '--query-gpu=name,compute_cap', '--format=csv,noheader'],
+                             capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        name, _, cap = line.rpartition(',')
+        try:
+            if float(cap.strip()) >= 10.0:
+                return name.strip()
+        except ValueError:
+            continue
+    return None
+
+
+def recommend_basalt():
+    gpu = blackwell_gpu()
+    if not gpu:
+        print('\nNo NVIDIA RTX 50-series GPU here, so Basalt (the faster engine for those cards) is skipped.')
+        print(f'If another machine on your network has one, Basalt can run there: {BASALT_URL}')
+        return
+    print(BASALT_TEXT.format(gpu=gpu, url=BASALT_URL))
+    if ask('Open the Basalt page in your browser now?', default_yes=True):
+        try:
+            import webbrowser
+            webbrowser.open(BASALT_URL)
+        except Exception:
+            pass
+
+
 def register_autostart_macos():
     label = 'com.atlantis.launcher'
     plist_dir = Path.home() / 'Library' / 'LaunchAgents'
@@ -369,6 +430,8 @@ def main():
 
     if ask('Auto-install Ollama?', default_yes=True):
         setup_ollama(os_name)
+
+    recommend_basalt()
 
     if ask('Auto-generate an HTTPS cert?', default_yes=True):
         setup_https_certs(os_name)

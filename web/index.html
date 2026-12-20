@@ -467,6 +467,10 @@
       </div>
       <div id="models-sidebar-backdrop" class="mobile-sidebar-backdrop"></div>
       <div id="models-main">
+        <div id="models-engine-tabs" role="tablist" aria-label="Inference engine">
+          <button type="button" class="models-engine-tab" data-engine="basalt" role="tab">Basalt <span class="tab-hint">GPU engine</span></button>
+          <button type="button" class="models-engine-tab" data-engine="ollama" role="tab">Ollama</button>
+        </div>
         <div id="models-toolbar">
           <button type="button" id="models-sidebar-toggle-btn" class="mobile-sidebar-toggle-btn" title="Installed models">☰</button>
           <input type="search" id="models-search-input" placeholder="Search the Ollama library… (Enter to search)">
@@ -512,6 +516,7 @@
           <span id="models-filter-note"></span>
         </div>
         <div id="models-results"></div>
+        <div id="models-basalt" hidden></div>
       </div>
     </div>
 
@@ -629,7 +634,7 @@
 
           <div class="settings-group">
             <h3>Engines</h3>
-            <p class="settings-hint">OpenAI-compatible servers besides Ollama: Basalt, llama.cpp, vLLM, LM Studio. Their models show up in every model picker as <code>engine::model</code>. The base URL usually ends in <code>/v1</code>. For the key you can write <code>file:/path/to/keyfile</code> to have the server read it from a private file instead of storing it here.</p>
+            <p class="settings-hint">OpenAI-compatible servers besides Ollama: Basalt, llama.cpp, vLLM, LM Studio. Their models show up in every model picker as <code>engine::model</code>. The base URL usually ends in <code>/v1</code>. For the key you can write <code>file:/path/to/keyfile</code> to have the server read it from a private file instead of storing it here. For Basalt, add the address of its manager (<code>tools/basalt_manager.py</code>, port 8081 on the GPU machine) to download and switch models from the Models page.</p>
             <div id="engines-list"></div>
             <button type="button" id="engine-add-btn" class="btn-sm">Add engine</button>
           </div>
@@ -719,6 +724,10 @@
           <div class="settings-group">
             <h3>Chat defaults</h3>
             <p class="settings-hint">Pre-selected whenever a new chat thread is started — from Home or "+ New chat".</p>
+            <div class="settings-field">
+              <label for="setting-default-model">Default model <span class="label-hint">(used where no agent picks one; also the pipeline manager's fallback)</span></label>
+              <select id="setting-default-model"></select>
+            </div>
             <div class="settings-field">
               <label for="setting-default-agent">Default agent</label>
               <select id="setting-default-agent"><option value="">No agent</option></select>
