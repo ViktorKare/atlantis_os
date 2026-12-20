@@ -1377,6 +1377,7 @@ def ollama_agentic(ollama_ep, model, messages, use_tools, step_idx, job_id, num_
             break
 
         msgs.append({'role': 'assistant', 'content': content, 'tool_calls': tool_calls})
+        nudged = True  # the nudge is only for a model that never starts on the tools
         _emit({'type': 'tool_calls_started', 'stepIndex': step_idx, 'calls': [
             {'tool': tc.get('function', {}).get('name', ''),
              'args': tc.get('function', {}).get('arguments', {})}
@@ -1471,6 +1472,7 @@ def openai_agentic(engine, model, messages, use_tools, step_idx, job_id, work_ro
             break
 
         msgs.append({'role': 'assistant', 'content': content, 'tool_calls': tool_calls})
+        nudged = True  # the nudge is only for a model that never starts on the tools
         parsed = []
         for tc in tool_calls:
             name = tc['function']['name']
